@@ -18,12 +18,12 @@ jobs:
       - name: Build TeleDrive-Setup.exe
         shell: cmd
         run: |
-          python -m PyInstaller --onefile --windowed --name TeleDrive-Setup --icon logo.ico --version-file version_info.txt --add-data "telegram_drive.py;payload" --add-data "telegram_drive_app.py;payload" --add-data "telegram_drive_mount.py;payload" --add-data "logo.png;payload" --add-data "logo.ico;payload" --add-data "logo.png;." --add-data "ckraft-mark.png;payload" --add-data "ckraft-wordmark.png;payload" --add-data "USER_MANUAL.md;payload" --add-data "version_info.txt;payload" --add-data "USER_MANUAL.pdf;payload" --add-data "UNINSTALL.bat;payload" --hidden-import cffi --hidden-import _cffi_backend --collect-all winfspy --collect-all cffi installer_gui.py
+          python -m PyInstaller --onefile --windowed --name TeleDrive-Setup --icon logo.ico --version-file version_info.txt --add-data "telegram_drive.py;payload" --add-data "telegram_drive_app.py;payload" --add-data "telegram_drive_mount.py;payload" --add-data "logo.png;payload" --add-data "logo.ico;payload" --add-data "logo.png;." --add-data "ckraft-mark.png;payload" --add-data "ckraft-wordmark.png;payload" --add-data "USER_MANUAL.md;payload" --add-data "version_info.txt;payload" --add-data "USER_MANUAL.pdf;payload" --add-data "UNINSTALL.bat;payload" --add-data "uninstaller_gui.py;payload" --hidden-import cffi --hidden-import _cffi_backend --collect-all winfspy --collect-all cffi installer_gui.py
       - name: Publish release with single installer file
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: TeleDrive v1.0.0 — by CKraft
+          tag_name: v1.0.1
+          name: TeleDrive v1.0.1 — by CKraft
           body: |
             TeleDrive by CKraft — your private Telegram channel as a Windows disk drive (T:).
             Download TeleDrive-Setup.exe and run it. The wizard asks where to save system files, desktop shortcut, and run on start.
