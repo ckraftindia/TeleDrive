@@ -128,6 +128,9 @@ call :step "Step 4 of 7: Building TeleDrive app"
 if errorlevel 1 goto :fail_build
 if not exist "%SRC%dist\TelegramDrive.exe" goto :fail_build
 echo  [OK] App built.
+echo  Building TeleDrive-Uninstall.exe...
+%PY% -m PyInstaller --noconfirm --onefile --windowed --name TeleDrive-Uninstall --icon logo.ico --version-file version_info.txt --hidden-import PIL --collect-all PIL uninstaller_gui.py >> "%LOG%" 2>&1
+if errorlevel 1 echo  [WARN] Uninstaller exe build failed - UNINSTALL.bat fallback will be used.
 
 REM ------------------------------------------------------------
 call :step "Step 5 of 7: Installing to %INSTALLDIR%"
@@ -145,6 +148,8 @@ copy /Y "%SRC%logo.ico" "%INSTALLDIR%\logo.ico" >nul
 copy /Y "%SRC%USER_MANUAL.pdf" "%INSTALLDIR%\USER_MANUAL.pdf" >nul 2>nul
 copy /Y "%SRC%USER_MANUAL.md" "%INSTALLDIR%\USER_MANUAL.md" >nul 2>nul
 copy /Y "%SRC%UNINSTALL.bat" "%INSTALLDIR%\UNINSTALL.bat" >nul 2>nul
+copy /Y "%SRC%dist\TeleDrive-Uninstall.exe" "%INSTALLDIR%\TeleDrive-Uninstall.exe" >nul 2>nul
+copy /Y "%SRC%logo.png" "%INSTALLDIR%\logo.png" >nul 2>nul
 REM Migrate existing setup from the build folder ONLY if the
 REM installed copy has none. Never overwrite user data.
 if not exist "%INSTALLDIR%\telegram_drive_config.json" (
@@ -160,9 +165,17 @@ REM ------------------------------------------------------------
 call :step "Step 6 of 7: Creating shortcuts"
 set "TD_EXE=%EXE%"
 set "TD_DIR=%INSTALLDIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $d=[Environment]::GetFolderPath('Desktop'); $s=$ws.CreateShortcut(\"$d\TeleDrive.lnk\"); $s.TargetPath=$env:TD_EXE; $s.WorkingDirectory=$env:TD_DIR; $s.IconLocation=\"$env:TD_DIR\logo.ico\"; $s.Description='TeleDrive by CKraft'; $s.Save(); $m=[Environment]::GetFolderPath('Programs'); $s2=$ws.CreateShortcut(\"$m\TeleDrive.lnk\"); $s2.TargetPath=$env:TD_EXE; $s2.WorkingDirectory=$env:TD_DIR; $s2.IconLocation=\"$env:TD_DIR\logo.ico\"; $s2.Description='TeleDrive by CKraft'; $s2.Save()" >> "%LOG%" 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $d=[Environment]::GetFolderPath('Desktop'); $s=$ws.CreateShortcut(\"$d\TeleDrive.lnk\"); $s.TargetPath=$env:TD_EXE; $s.WorkingDirectory=$env:TD_DIR; $s.IconLocation=\"$env:TD_DIR\logo.ico\"; $s.Description='TeleDrive by CKraft'; $s.Save(); $m=[Environment]::GetFolderPath('Programs'); $s2=$ws.CreateShortcut(\"$m\TeleDrive.lnk\"); $s2.TargetPath=$env:TD_EXE; $s2.WorkingDirectory=$env:TD_DIR; $s2.IconLocation=\"$env:TD_DIR\logo.ico\"; $s2.Description='TeleDrive by CKraft'; $s2.Save(); $s3=$ws.CreateShortcut(\"$m\Uninstall TeleDrive.lnk\"); $s3.TargetPath=\"$env:TD_DIR\TeleDrive-Uninstall.exe\"; $s3.WorkingDirectory=$env:TD_DIR; $s3.IconLocation=\"$env:TD_DIR\logo.ico\"; $s3.Description='Uninstall TeleDrive by CKraft'; $s3.Save()" >> "%LOG%" 2>&1
 if errorlevel 1 echo  [WARN] Shortcut creation had a problem - see install.log
 echo  [OK] Desktop + Start Menu shortcuts created.
+REM Windows Settings ^> Apps entry (per-user)
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayName /t REG_SZ /d "TeleDrive" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v Publisher /t REG_SZ /d "CKraft" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayVersion /t REG_SZ /d "1.0.1" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayIcon /t REG_SZ /d "%INSTALLDIR%\logo.ico" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v InstallLocation /t REG_SZ /d "%INSTALLDIR%" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v UninstallString /t REG_SZ /d "\"%INSTALLDIR%\TeleDrive-Uninstall.exe\"" /f >nul
+echo  [OK] Registered in Windows Settings ^> Apps.
 
 REM ------------------------------------------------------------
 call :step "Step 7 of 7: Run on Windows startup?"

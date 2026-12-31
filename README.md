@@ -1,5 +1,7 @@
 # TeleDrive by CKraft — your own Telegram drive, no third-party app
 
+
+> **Version 1.0.1** — UI flicker fix (cached gradient/status, debounced resize), FHD/HiDPI refined interface, proper uninstaller (Start Menu + Windows Settings > Apps), and in-app updates. Note: v1.0.0 has no updater, so install v1.0.1 once manually from GitHub Releases; future updates arrive in-app (banner + **Update now**, or sidebar **Check for updates**).
 ![CKraft](ckraft-wordmark.png)
 
 Store files in your own private Telegram channel using **only the official
@@ -373,3 +375,12 @@ If it still crashes:
 ---
 
 **TeleDrive • by CKraft**
+
+
+## Uninstall
+
+Use **Windows Settings > Apps > TeleDrive > Uninstall**, or Start Menu > **Uninstall TeleDrive**, or `TeleDrive-Uninstall.exe` in the install folder. It asks whether to keep your config/file index/cache (default: keep, recommended) and never deletes files in Telegram.
+
+## Updates
+
+TeleDrive checks GitHub (ckraftindia/TeleDrive) for a newer release once a day, silently if offline. If one exists, a banner offers **Update now** — it downloads TeleDrive-Setup.exe and runs it; your config and file index are preserved. You can also click **Check for updates** in the sidebar any time.

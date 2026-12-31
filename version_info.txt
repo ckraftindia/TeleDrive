@@ -2,8 +2,8 @@
 # Shows in Explorer > TelegramDrive.exe > Properties > Details.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 0, 1, 0),
+    prodvers=(1, 0, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         '040904B0',
         [StringStruct('CompanyName', 'CKraft'),
          StringStruct('FileDescription', 'TeleDrive by CKraft'),
-         StringStruct('FileVersion', '1.0.0.0'),
+         StringStruct('FileVersion', '1.0.1.0'),
          StringStruct('InternalName', 'TeleDrive'),
          StringStruct('LegalCopyright', 'by CKraft'),
          StringStruct('OriginalFilename', 'TelegramDrive.exe'),
          StringStruct('ProductName', 'TeleDrive'),
-         StringStruct('ProductVersion', '1.0.0.0')])
+         StringStruct('ProductVersion', '1.0.1.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]

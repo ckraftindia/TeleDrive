@@ -37,9 +37,10 @@ timeout /t 2 /nobreak >nul
 
 echo  Removing startup entry...
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v TelegramDrive /f >nul 2>nul
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /f >nul 2>nul
 
 echo  Removing shortcuts...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); Remove-Item \"$d\TeleDrive.lnk\" -Force -ErrorAction SilentlyContinue; $m=[Environment]::GetFolderPath('Programs'); Remove-Item \"$m\TeleDrive.lnk\" -Force -ErrorAction SilentlyContinue"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); Remove-Item \"$d\TeleDrive.lnk\" -Force -ErrorAction SilentlyContinue; $m=[Environment]::GetFolderPath('Programs'); Remove-Item \"$m\TeleDrive.lnk\" -Force -ErrorAction SilentlyContinue; Remove-Item \"$m\Uninstall TeleDrive.lnk\" -Force -ErrorAction SilentlyContinue"
 
 echo.
 echo  Keep your TeleDrive data - config, file index, cache?
@@ -54,6 +55,10 @@ del /Q "%INSTALLDIR%\logo.ico" >nul 2>nul
 del /Q "%INSTALLDIR%\USER_MANUAL.pdf" >nul 2>nul
 del /Q "%INSTALLDIR%\USER_MANUAL.md" >nul 2>nul
 del /Q "%INSTALLDIR%\UNINSTALL.bat" >nul 2>nul
+del /Q "%INSTALLDIR%\TeleDrive-Uninstall.exe" >nul 2>nul
+del /Q "%INSTALLDIR%\logo.png" >nul 2>nul
+del /Q "%INSTALLDIR%\ckraft-mark.png" >nul 2>nul
+del /Q "%INSTALLDIR%\ckraft-wordmark.png" >nul 2>nul
 echo.
 echo  Done. App removed. Your data is kept in:
 echo    %INSTALLDIR%

@@ -33,7 +33,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "TeleDrive"
+APP_VERSION = "1.0.1"
 BYLINE = "by CKraft"
+UNINSTALL_EXE = "TeleDrive-Uninstall.exe"
+UNINSTALL_KEY = (r"Software\Microsoft\Windows\CurrentVersion"
+                 r"\Uninstall\TeleDrive")
 EXE_NAME = "TelegramDrive.exe"          # kept for startup compatibility
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "TelegramDrive"
@@ -62,6 +66,7 @@ PAYLOAD_FILES = [
     "telegram_drive_mount.py", "logo.png", "logo.ico",
     "ckraft-mark.png", "ckraft-wordmark.png", "version_info.txt",
     "USER_MANUAL.pdf", "USER_MANUAL.md", "UNINSTALL.bat",
+    "uninstaller_gui.py",
 ]
 # Files copied into the install folder beside the app exe.
 SYSTEM_FILES = ["logo.ico", "logo.png", "USER_MANUAL.pdf",
@@ -547,6 +552,21 @@ def build_app(py_cmd, build_dir, log):
     if rc != 0 or not exe.exists():
         raise err_build()
     log.log("App built successfully.")
+    # Proper uninstaller exe (Settings > Apps + Start Menu entry).
+    if (build_dir / "uninstaller_gui.py").exists():
+        log.log("Building TeleDrive-Uninstall.exe...")
+        uargs = py_cmd + [
+            "-m", "PyInstaller", "--noconfirm", "--onefile",
+            "--windowed", "--name", "TeleDrive-Uninstall",
+            "--icon", "logo.ico",
+            "--version-file", "version_info.txt",
+            "--hidden-import", "PIL", "--collect-all", "PIL",
+            "uninstaller_gui.py"]
+        rc = run_stream(uargs, log, cwd=build_dir,
+                        step="PyInstaller uninstaller build")
+        if rc != 0 or not (build_dir / "dist" / UNINSTALL_EXE).exists():
+            log.log("Uninstaller exe build failed; UNINSTALL.bat "
+                    "fallback will be installed instead.")
     return exe
 
 
@@ -597,6 +617,9 @@ def install_system_files(built_exe, payload_dir, dest, log):
     dest.mkdir(parents=True, exist_ok=True)
     try:
         shutil.copy2(built_exe, dest / EXE_NAME)
+        uninst = Path(built_exe).parent / UNINSTALL_EXE
+        if uninst.exists():
+            shutil.copy2(uninst, dest / UNINSTALL_EXE)
         for name in SYSTEM_FILES:
             src = payload_dir / name
             if src.exists():
@@ -619,20 +642,22 @@ def install_system_files(built_exe, payload_dir, dest, log):
             "(existing config/index/cache/logs kept).")
 
 
-def create_shortcut(dest, where, log):
+def create_shortcut(dest, where, log, name="TeleDrive",
+                    target=None, description="TeleDrive by CKraft"):
     """where: 'Desktop' or 'Programs' (Start Menu). Windows only."""
     if not is_windows():
         log.log(f"Shortcut ({where}) skipped: Windows only.")
         return
-    env = dict(os.environ, TD_EXE=str(dest / EXE_NAME),
-               TD_DIR=str(dest), TD_WHERE=where)
+    env = dict(os.environ, TD_EXE=str(target or (dest / EXE_NAME)),
+               TD_DIR=str(dest), TD_WHERE=where, TD_NAME=name,
+               TD_DESC=description)
     ps = ("$ws=New-Object -ComObject WScript.Shell; "
           "$d=[Environment]::GetFolderPath($env:TD_WHERE); "
-          "$s=$ws.CreateShortcut(\"$d\\TeleDrive.lnk\"); "
+          "$s=$ws.CreateShortcut(\"$d\\$env:TD_NAME.lnk\"); "
           "$s.TargetPath=$env:TD_EXE; "
           "$s.WorkingDirectory=$env:TD_DIR; "
           "$s.IconLocation=\"$env:TD_DIR\\logo.ico\"; "
-          "$s.Description='TeleDrive by CKraft'; $s.Save()")
+          "$s.Description=$env:TD_DESC; $s.Save()")
     rc = run_stream(["powershell", "-NoProfile", "-ExecutionPolicy",
                      "Bypass", "-Command", ps], log, env=env,
                     step=f"Create {where} shortcut")
@@ -662,6 +687,40 @@ def apply_startup(enabled, dest, log):
     except OSError:
         log.log_traceback()
         raise err_startup()
+
+
+def register_uninstall_entry(dest, log):
+    """Windows Settings > Apps entry (per-user HKCU)."""
+    if not is_windows():
+        log.log("Settings > Apps entry skipped: Windows only.")
+        return
+    uninst = dest / UNINSTALL_EXE
+    if not uninst.exists():
+        uninst = dest / "UNINSTALL.bat"
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              UNINSTALL_KEY) as k:
+            vals = {
+                "DisplayName": "TeleDrive",
+                "Publisher": "CKraft",
+                "DisplayVersion": APP_VERSION,
+                "DisplayIcon": str(dest / "logo.ico"),
+                "InstallLocation": str(dest),
+                "UninstallString": f'"{uninst}"',
+                "QuietUninstallString": f'"{uninst}"',
+                "NoModify": 1, "NoRepair": 1,
+            }
+            for name, val in vals.items():
+                typ = winreg.REG_DWORD if isinstance(val, int) \
+                    else winreg.REG_SZ
+                winreg.SetValueEx(k, name, 0, typ, val)
+        log.log("Registered in Windows Settings > Apps "
+                "(TeleDrive, CKraft).")
+    except OSError:
+        log.log_traceback()
+        log.log("Could not register Settings > Apps entry; "
+                "uninstaller is still in the install folder.")
 
 
 def sync_config_startup(dest, enabled, log):
@@ -727,6 +786,12 @@ def run_install(dest, options, log, progress):
         create_shortcut(dest, "Desktop", log)
     if options.get("startmenu"):
         create_shortcut(dest, "Programs", log)
+        uninst = dest / UNINSTALL_EXE
+        create_shortcut(
+            dest, "Programs", log, name="Uninstall TeleDrive",
+            target=uninst if uninst.exists() else dest / "UNINSTALL.bat",
+            description="Uninstall TeleDrive by CKraft")
+    register_uninstall_entry(dest, log)
     at(5)
     apply_startup(bool(options.get("startup")), dest, log)
     sync_config_startup(dest, bool(options.get("startup")), log)
@@ -919,7 +984,7 @@ class InstallerWizard(tk.Tk):
                 "(app, logs, config, cache)",
                 "•  Install Python 3.11 and the WinFsp driver if missing",
                 "•  Build and install TeleDrive there",
-                "•  Create shortcuts and set run-on-start, as you choose"]:
+                "•  Create shortcuts, run-on-start and an uninstaller, as you choose"]:
             tk.Label(card, text=text, bg=CARD, fg=TEXT,
                      font=(FONT, 11), wraplength=640,
                      justify="left").pack(anchor="w", pady=2)
@@ -1249,6 +1314,16 @@ def main(argv=None):
     for a in argv:
         if a.startswith("--page="):
             page = a.split("=", 1)[1]
+    if is_windows():
+        try:
+            import ctypes
+            try:
+                ctypes.windll.user32.SetProcessDpiAwarenessContext(
+                    ctypes.c_void_p(-4))
+            except Exception:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
     app = InstallerWizard(start_page=page)
     app.mainloop()
     return 0

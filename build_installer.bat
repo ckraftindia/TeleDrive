@@ -69,6 +69,7 @@ echo Building single-file TeleDrive-Setup.exe ...
     --add-data "USER_MANUAL.pdf;payload" ^
     --add-data "USER_MANUAL.md;payload" ^
     --add-data "UNINSTALL.bat;payload" ^
+    --add-data "uninstaller_gui.py;payload" ^
     --add-data "logo.png;." ^
     --hidden-import PIL ^
     --hidden-import PIL.Image ^

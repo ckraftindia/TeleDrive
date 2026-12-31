@@ -24,6 +24,7 @@ import threading
 import time
 import traceback
 import tkinter as tk
+import urllib.request
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -58,6 +59,64 @@ def app_dir():
 
 APP_NAME = "TeleDrive"
 APP_BYLINE = "by CKraft"
+APP_VERSION = "1.0.1"  # single source of truth for version
+UPDATE_API = ("https://api.github.com/repos/ckraftindia/TeleDrive"
+              "/releases/latest")
+UPDATE_ASSET = "TeleDrive-Setup.exe"
+
+
+def _version_tuple(v):
+    parts = []
+    for chunk in str(v).lstrip("vV").split("."):
+        num = "".join(c for c in chunk if c.isdigit())
+        parts.append(int(num) if num else 0)
+    return tuple(parts) or (0,)
+
+
+def is_newer_version(latest, current=APP_VERSION):
+    a, b = _version_tuple(latest), _version_tuple(current)
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+
+
+def fetch_latest_release(timeout=8):
+    """(version, setup_url) from GitHub, or raise. No token needed."""
+    req = urllib.request.Request(
+        UPDATE_API, headers={"Accept": "application/vnd.github+json",
+                             "User-Agent": f"TeleDrive/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    version = str(data.get("tag_name", "")).lstrip("vV")
+    url = None
+    for asset in data.get("assets", []):
+        if asset.get("name") == UPDATE_ASSET:
+            url = asset.get("browser_download_url")
+    return version, url
+
+
+def enable_dpi_awareness():
+    """Windows HiDPI: render at native resolution instead of letting
+    Windows bitmap-scale (blurry/ghosting) the Tk window. Must run
+    before the Tk root is created. No-op elsewhere."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        try:
+            # Per-monitor DPI aware v2 (Windows 10 1703+)
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(
+                ctypes.c_void_p(-4))
+            return
+        except Exception:
+            pass
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            return
+        except Exception:
+            pass
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 def resource_path(name):
@@ -129,7 +188,7 @@ def config_path():
 
 def load_config():
     cfg = {"token": "", "chat_id": "", "startup": True, "letter": "T",
-           "post_manifest": False}
+           "post_manifest": False, "last_update_check": 0}
     p = config_path()
     if p.exists():
         try:
@@ -138,6 +197,8 @@ def load_config():
             cfg["chat_id"] = str(data.get("chat_id", ""))
             cfg["startup"] = bool(data.get("startup", True))
             cfg["post_manifest"] = bool(data.get("post_manifest", False))
+            cfg["last_update_check"] = float(
+                data.get("last_update_check", 0) or 0)
             letter = str(data.get("letter", "T")).strip().upper()[:1]
             if letter.isalpha():
                 cfg["letter"] = letter
@@ -288,14 +349,22 @@ PART_RE = re.compile(r"part (\d+)/(\d+)")
 class TelegramDriveApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("TeleDrive • by CKraft")
+        self.title(f"TeleDrive {APP_VERSION} • by CKraft")
         self.configure(bg=BG)
-        # Responsive layout (sidebar fixed, main column + files table
-        # expand to fill), starting at a size that fits the screen.
-        self.minsize(900, 640)
+        # FHD-first responsive layout: roomy 1280x880 on 1920x1080,
+        # still fits 1366x768 laptops. Sidebar fixed, main expands.
+        self.minsize(960, 640)
         self.update_idletasks()
-        w = min(1040, max(900, self.winfo_screenwidth() - 40))
-        h = min(880, max(640, self.winfo_screenheight() - 80))
+        # Tk font scaling from real DPI (96dpi = 1.0) so text stays
+        # crisp and correctly sized on scaled FHD displays.
+        try:
+            dpi = self.winfo_fpixels("1i")
+            if dpi > 0:
+                self.tk.call("tk", "scaling", max(1.0, dpi / 72.0))
+        except tk.TclError:
+            pass
+        w = min(1280, max(960, self.winfo_screenwidth() - 64))
+        h = min(880, max(640, self.winfo_screenheight() - 96))
         x = max(0, (self.winfo_screenwidth() - w) // 2)
         y = max(0, (self.winfo_screenheight() - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
@@ -311,6 +380,21 @@ class TelegramDriveApp(tk.Tk):
         self._logo_refs = []
         self.activity_items = []
         self._activity_wrap = 250
+        # --- flicker guards: last-applied UI values -----------------
+        # Widgets are only reconfigured when a value actually
+        # changes; idle poll cycles touch nothing on screen.
+        self._ui_cache = {}
+        self._sync_cache = None
+        self._conn_cache = None
+        self._list_sig = None
+        self._activity_sig = None
+        self._activity_rows = []
+        self._hero_size = None
+        self._hero_after = None
+        self._hero_grad_img = None
+        self._hero_grad_item = None
+        self._activity_after = None
+        self._progress_cache = None
 
         cfg = load_config()
         self._build_ui(cfg)
@@ -324,7 +408,7 @@ class TelegramDriveApp(tk.Tk):
         self.refresh_list()
         self.log(f"Debug log: {tdm.log_file_path(app_dir())} "
                  "(send this file if the drive crashes)")
-        self.after(100, self._poll_queue)
+        self.after(500, self._poll_queue)
         self.after(5000, self._mount_watchdog)
         if cfg["token"] and cfg["chat_id"]:
             self.log("Config loaded. Ready.")
@@ -332,6 +416,9 @@ class TelegramDriveApp(tk.Tk):
             self.log("First time? Paste your Bot Token and Chat ID above, "
                      "click Save Config. See README.md for setup.")
         self._start_tray()
+        # Silent update check at most once a day (offline = no-op).
+        if time.time() - float(cfg.get("last_update_check", 0)) > 86400:
+            self.after(3000, lambda: self.check_for_updates())
         # Auto-mount on start (Windows login launch) if config saved.
         if (sys.platform == "win32" and cfg["token"] and cfg["chat_id"]
                 and cfg.get("startup", True)
@@ -412,20 +499,67 @@ class TelegramDriveApp(tk.Tk):
                         font=(FONT, 8, "bold"), padx=10, pady=3)
 
     def _gradient(self, canvas, w, h, c1, c2):
+        """Hero gradient as ONE cached image item.
+
+        v1.0.0 deleted and recreated ~w/4 rectangle items on every
+        <Configure> event; Windows sends those constantly while
+        resizing/scaling, which made the whole window flicker and
+        ghost. Now: render once per size, reuse the image item."""
+        if w < 2 or h < 2 or self._hero_size == (w, h):
+            return
+        self._hero_size = (w, h)
+        img = None
+        try:
+            from PIL import Image, ImageTk
+            def rgb(c):
+                return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
+            a, b = rgb(c1), rgb(c2)
+            strip = Image.new("RGB", (256, 1))
+            strip.putdata([tuple(int(a[j] + (b[j] - a[j]) * i / 255)
+                                 for j in range(3))
+                           for i in range(256)])
+            img = ImageTk.PhotoImage(strip.resize((w, h)))
+        except Exception:
+            img = None
+        if img is not None:
+            self._hero_grad_img = img  # keep reference alive
+            if canvas.type(self._hero_grad_item) != "image":
+                canvas.delete(self._hero_grad_item)
+                self._hero_grad_item = canvas.create_image(
+                    0, 0, anchor="nw", image=img, tags="grad")
+                # Raise every other item above the gradient image.
+                for item in canvas.find_all():
+                    if item != self._hero_grad_item:
+                        canvas.tag_raise(item)
+            else:
+                canvas.itemconfig(self._hero_grad_item, image=img)
+            return
+        # Pillow missing: coarse 32-band fallback, still once per size.
         canvas.delete("grad")
-        def rgb(c):
+        def rgb2(c):
             return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
-        a, b = rgb(c1), rgb(c2)
-        steps = max(2, w // 4)
+        a, b = rgb2(c1), rgb2(c2)
+        steps = 32
         for i in range(steps):
             t = i / (steps - 1)
             col = "#%02x%02x%02x" % tuple(
                 int(a[j] + (b[j] - a[j]) * t) for j in range(3))
-            x0 = int(i * w / steps)
-            x1 = int((i + 1) * w / steps) + 1
-            canvas.create_rectangle(x0, 0, x1, h, fill=col, outline="",
-                                    tags="grad")
-        canvas.tag_lower("grad")
+            canvas.create_rectangle(int(i * w / steps), 0,
+                                    int((i + 1) * w / steps) + 1, h,
+                                    fill=col, outline="", tags="grad")
+        canvas.lower("grad")
+
+    def _set(self, widget, **kw):
+        """config() only for options whose value actually changed."""
+        changed = {}
+        for k, v in kw.items():
+            key = (id(widget), k)
+            if self._ui_cache.get(key) != v:
+                self._ui_cache[key] = v
+                changed[k] = v
+        if changed:
+            widget.config(**changed)
+        return bool(changed)
 
     def _build_ui(self, cfg):
         self._styles()
@@ -436,7 +570,7 @@ class TelegramDriveApp(tk.Tk):
         root.pack(fill="both", expand=True)
 
         # ---------- sidebar ----------
-        side = tk.Frame(root, bg="#050508", width=228)
+        side = tk.Frame(root, bg="#050508", width=240)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         tk.Frame(side, bg=ACCENT, width=3).pack(side="right", fill="y")
@@ -448,7 +582,7 @@ class TelegramDriveApp(tk.Tk):
             tk.Label(side, text="CK", bg=ACCENT, fg="white",
                      font=(FONT, 26, "bold"), width=3).pack(pady=(22, 8))
         tk.Label(side, text="TeleDrive", bg="#050508", fg="white",
-                 font=(FONT, 20, "bold")).pack()
+                 font=(FONT, 22, "bold")).pack()
         tk.Label(side, text="by CKraft", bg="#050508", fg="#9D4DFF",
                  font=(FONT, 9, "bold")).pack(pady=(1, 4))
         tk.Label(side, text="Your Telegram channel\nas a Windows disk",
@@ -461,13 +595,19 @@ class TelegramDriveApp(tk.Tk):
         for text, cmd in [("⬆   Upload File", self.on_upload_file),
                           ("🗂   Upload Folder", self.on_upload_folder),
                           ("👁   Watch Folder", self.on_toggle_watch),
-                          ("↻   Refresh Files", self.refresh_list)]:
+                          ("↻   Refresh Files", lambda: self.refresh_list(force=True))]:
             b = self._button(side, text, cmd, sidebar=True)
             b.pack(fill="x", padx=16, pady=3)
             if "Watch" not in text:
                 self.buttons.append(b)
             else:
                 self.side_watch_btn = b
+        upd = self._button(side, "⬇   Check for updates",
+                           lambda: self.check_for_updates(manual=True),
+                           sidebar=True)
+        upd.pack(fill="x", padx=16, pady=3)
+        tk.Label(side, text=f"Version {APP_VERSION}",
+                 bg="#050508", fg=MUTED, font=(FONT, 8)).pack(pady=(8, 0))
         tk.Label(side, text="Official Bot API only\nNo third-party storage",
                  bg="#050508", fg="#A7A7B8", font=(FONT, 8),
                  justify="center").pack(side="bottom", pady=(0, 10))
@@ -483,13 +623,18 @@ class TelegramDriveApp(tk.Tk):
 
         # ---------- main column ----------
         main = tk.Frame(root, bg=BG)
-        main.pack(side="left", fill="both", expand=True, padx=16, pady=14)
+        main.pack(side="left", fill="both", expand=True, padx=20, pady=16)
 
         # Hero: gradient drive status
-        hero = tk.Canvas(main, height=116, bg="#000000",
+        hero = tk.Canvas(main, height=108, bg="#000000",
                          highlightthickness=0)
-        hero.pack(fill="x", pady=(0, 12))
+        hero.pack(fill="x", pady=(0, 10))
         self.hero = hero
+        # Gradient placeholder FIRST so logo/text/button layer above it
+        # (canvas.lower() does not reliably sink an image below window
+        # items; creation order does).
+        self._hero_grad_item = hero.create_rectangle(
+            0, 0, 1, 1, fill=ACCENT, outline="", tags="grad")
         hero_logo = load_logo_image(72)
         if hero_logo is not None:
             self._logo_refs.append(hero_logo)
@@ -526,9 +671,31 @@ class TelegramDriveApp(tk.Tk):
                                      fg=MUTED)
         self.letter_var.trace_add("write", lambda *a: self._sync_status())
 
+        # Update banner (hidden unless a newer release exists)
+        self.update_banner = tk.Frame(main, bg=ACCENT)
+        self.update_label = tk.Label(
+            self.update_banner, bg=ACCENT, fg="white",
+            font=(FONT, 10, "bold"), anchor="w")
+        self.update_label.pack(side="left", padx=14, pady=8,
+                               fill="x", expand=True)
+        self.update_btn = tk.Button(
+            self.update_banner, text="Update now",
+            command=self.on_update_now, bg="white", fg=ACCENT,
+            activebackground="#EDE4FF", activeforeground=ACCENT,
+            relief="flat", bd=0, cursor="hand2",
+            font=(FONT, 10, "bold"), padx=16, pady=6)
+        self.update_btn.pack(side="right", padx=(0, 8), pady=6)
+        tk.Button(self.update_banner, text="✕", bg=ACCENT, fg="white",
+                  activebackground=ACCENT_H, activeforeground="white",
+                  relief="flat", bd=0, cursor="hand2",
+                  command=lambda: self.update_banner.pack_forget()
+                  ).pack(side="right", padx=(0, 10))
+        self._update_info = None  # (version, url)
+
         # Stats row
         stats = tk.Frame(main, bg=BG)
-        stats.pack(fill="x", pady=(0, 12))
+        self._stats_frame = stats
+        stats.pack(fill="x", pady=(0, 10))
         self.stat_labels = {}
         for i, (key, icon, label) in enumerate([
                 ("files", "🗂", "FILES STORED"),
@@ -543,14 +710,14 @@ class TelegramDriveApp(tk.Tk):
                      font=(FONT, 8, "bold")).pack(anchor="w", padx=12,
                                                    pady=(8, 0))
             val = tk.Label(card, text="—", bg=CARD, fg=TEXT,
-                           font=(FONT, 16, "bold"))
+                           font=(FONT, 15, "bold"))
             val.pack(anchor="w", padx=12, pady=(0, 8))
             self.stat_labels[key] = val
         self.stat_labels["watch"].config(text="Off", font=(FONT, 13, "bold"))
 
         # Middle: connection/actions | activity/progress
         mid = tk.Frame(main, bg=BG)
-        mid.pack(fill="x", pady=(0, 12))
+        mid.pack(fill="x", pady=(0, 10))
         mid.columnconfigure(0, weight=5)
         mid.columnconfigure(1, weight=3)
         left = tk.Frame(mid, bg=BG)
@@ -691,11 +858,27 @@ class TelegramDriveApp(tk.Tk):
         self._sync_status()
 
     def _hero_resize(self, event):
+        # Debounce: redraw once, 200ms after resizing stops, and
+        # only if the size really changed (gradient itself is cached).
         w, h = event.width, event.height
+        if (w, h) == self._hero_size:
+            return
+        if self._hero_size is None:
+            self._apply_hero_size(w, h)  # first draw: immediate
+            return
+        if self._hero_after is not None:
+            self.after_cancel(self._hero_after)
+        self._hero_after = self.after(
+            200, lambda: self._apply_hero_size(w, h))
+
+    def _apply_hero_size(self, w, h):
+        self._hero_after = None
+        if (w, h) == self._hero_size:
+            return
         self._gradient(self.hero, w, h, ACCENT, BLACK)
-        self.hero.coords(self._hero_btn_win, w - 22, 38)
-        self.hero.coords(self._hero_letter_win, w - 22, 84)
-        self.hero.coords(self._hero_letter_lbl, w - 78, 84)
+        self.hero.coords(self._hero_btn_win, w - 24, 40)
+        self.hero.coords(self._hero_letter_win, w - 24, 88)
+        self.hero.coords(self._hero_letter_lbl, w - 80, 88)
 
     def _toggle_log(self):
         if self._log_visible:
@@ -708,34 +891,69 @@ class TelegramDriveApp(tk.Tk):
 
     def _on_activity_resize(self, width):
         wrap = max(180, width - 110)
-        if abs(wrap - getattr(self, "_activity_wrap", 250)) > 24:
-            self._activity_wrap = wrap
-            if hasattr(self, "progress_label"):
-                self.progress_label.config(wraplength=wrap + 40)
-            self._render_activity()
+        if abs(wrap - getattr(self, "_activity_wrap", 250)) <= 24:
+            return
+        if self._activity_after is not None:
+            self.after_cancel(self._activity_after)
+        self._activity_after = self.after(
+            200, lambda: self._apply_activity_wrap(wrap))
+
+    def _apply_activity_wrap(self, wrap):
+        self._activity_after = None
+        if wrap == self._activity_wrap:
+            return
+        self._activity_wrap = wrap
+        if hasattr(self, "progress_label"):
+            self._set(self.progress_label, wraplength=wrap + 40)
+        self._activity_sig = None  # wrap changed: relabel pooled rows
+        self._render_activity()
 
     def _render_activity(self):
+        """Pooled rows: labels are created once and relabelled only
+        when content/wrap changes. v1.0.0 destroyed+recreated every
+        row on resize, feeding a Configure->render->Configure loop."""
         if not hasattr(self, "activity_frame"):
             return
-        for w in self.activity_frame.winfo_children():
-            w.destroy()
-        items = self.activity_items[:6]
-        if not items:
-            tk.Label(self.activity_frame,
-                     text="Nothing yet — uploads and\nmount events appear here.",
-                     bg=CARD, fg=MUTED, font=(FONT, 9),
-                     justify="left").pack(anchor="w", pady=4)
+        items = tuple(self.activity_items[:6])
+        sig = (items, self._activity_wrap)
+        if sig == self._activity_sig:
             return
-        for when, icon, text in items:
+        self._activity_sig = sig
+        rows = self._activity_rows
+        # Grow pool once (max 6 rows + empty label handled as row 0).
+        while len(rows) < 6:
             row = tk.Frame(self.activity_frame, bg=CARD)
-            row.pack(fill="x", pady=2)
-            tk.Label(row, text=icon, bg=CARD, font=(FONT, 10)
-                     ).pack(side="left")
-            tk.Label(row, text=text, bg=CARD, fg=TEXT, font=(FONT, 9),
-                     anchor="w", wraplength=self._activity_wrap, justify="left"
-                     ).pack(side="left", padx=6, fill="x", expand=True)
-            tk.Label(row, text=when, bg=CARD, fg=MUTED, font=(FONT, 8)
-                     ).pack(side="right")
+            icon = tk.Label(row, bg=CARD, font=(FONT, 10))
+            icon.pack(side="left")
+            text = tk.Label(row, bg=CARD, fg=TEXT, font=(FONT, 9),
+                            anchor="w", justify="left")
+            text.pack(side="left", padx=6, fill="x", expand=True)
+            when = tk.Label(row, bg=CARD, fg=MUTED, font=(FONT, 8))
+            when.pack(side="right")
+            rows.append((row, icon, text, when))
+        if not items:
+            row, icon, text, when = rows[0]
+            self._set(icon, text="")
+            self._set(text, text="Nothing yet — uploads and\n"
+                                 "mount events appear here.",
+                      fg=MUTED, wraplength=self._activity_wrap)
+            self._set(when, text="")
+            if not row.winfo_ismapped():
+                row.pack(fill="x", pady=4)
+            for extra in rows[1:]:
+                extra[0].pack_forget()
+            return
+        for i, (row, icon, text, when) in enumerate(rows):
+            if i < len(items):
+                w_, ic, tx = items[i]
+                self._set(icon, text=ic)
+                self._set(text, text=tx, fg=TEXT,
+                          wraplength=self._activity_wrap)
+                self._set(when, text=w_)
+                if not row.winfo_ismapped():
+                    row.pack(fill="x", pady=2)
+            else:
+                row.pack_forget()
 
     def add_activity(self, icon, text):
         when = time.strftime("%H:%M")
@@ -750,40 +968,49 @@ class TelegramDriveApp(tk.Tk):
         mounted = self.mount is not None and self.mount.mounted
         letter = (self.mount.mountpoint if mounted
                   else (self.letter_var.get().strip().upper() or "T") + ":")
+        configured0 = bool(getattr(self, "token_var", None)
+                           and self.token_var.get().strip()
+                           and self.chat_var.get().strip())
+        watching0 = bool(self.watch_thread
+                         and self.watch_thread.is_alive())
+        sig = (mounted, letter, configured0, watching0)
+        if sig == self._sync_cache:
+            return
+        self._sync_cache = sig
         self.hero.itemconfig(self.hero_title, text=f"{letter}  TeleDrive")
         self.hero.itemconfig(
             self.hero_sub,
             text=(f"Mounted — open {letter}\\ in File Explorer, "
                   "copy files like a normal disk" if mounted else
                   "Not mounted — click Mount Drive to add it to Explorer"))
-        self.side_mount_pill.config(
-            text=f"●  {letter} MOUNTED" if mounted else "○  NOT MOUNTED",
-            bg=ACCENT if mounted else CARD_HI,
-            fg=TEXT if mounted else MUTED)
+        self._set(self.side_mount_pill,
+                  text=f"●  {letter} MOUNTED" if mounted else "○  NOT MOUNTED",
+                  bg=ACCENT if mounted else CARD_HI,
+                  fg=TEXT if mounted else MUTED)
         configured = bool(getattr(self, "token_var", None)
                           and self.token_var.get().strip()
                           and self.chat_var.get().strip())
-        self.side_conn_pill.config(
-            text="●  CONNECTED" if configured else "○  NOT CONFIGURED",
-            bg=ACCENT if configured else CARD_HI,
-            fg=TEXT if configured else MUTED)
+        self._set(self.side_conn_pill,
+                  text="●  CONNECTED" if configured else "○  NOT CONFIGURED",
+                  bg=ACCENT if configured else CARD_HI,
+                  fg=TEXT if configured else MUTED)
         watching = bool(self.watch_thread
                         and self.watch_thread.is_alive())
         if hasattr(self, "stat_labels"):
-            self.stat_labels["watch"].config(
-                text="On 👁" if watching else "Off")
+            self._set(self.stat_labels["watch"],
+                      text="On 👁" if watching else "Off")
 
     def _update_conn_status(self):
         if not hasattr(self, "conn_dot"):
             return
-        if self.token_var.get().strip() and self.chat_var.get().strip():
-            self.conn_dot.config(fg=GREEN)
-            self.conn_status.config(
-                text="Config present — saved next to the app")
-        else:
-            self.conn_dot.config(fg=RED)
-            self.conn_status.config(
-                text="Not configured — paste Bot Token + Chat ID, then Save")
+        ok = bool(self.token_var.get().strip()
+                  and self.chat_var.get().strip())
+        if ok != self._conn_cache:
+            self._conn_cache = ok
+            self._set(self.conn_dot, fg=GREEN if ok else RED)
+            self._set(self.conn_status, text=(
+                "Config present — saved next to the app" if ok else
+                "Not configured — paste Bot Token + Chat ID, then Save"))
         self._sync_status()
 
 
@@ -794,20 +1021,22 @@ class TelegramDriveApp(tk.Tk):
     def log(self, msg):
         self.log_text.config(state="normal")
         self.log_text.insert("end", msg + "\n")
+        if int(self.log_text.index("end-1c").split(".")[0]) > 500:
+            self.log_text.delete("1.0", "200.0")
         self.log_text.see("end")
         self.log_text.config(state="disabled")
         # Mirror key events into Recent activity + transfer label.
         if msg.startswith("✅"):
             self.add_activity("✅", msg[2:].strip())
-            self.progress_label.config(text=msg, fg=GREEN)
-            self.progress.config(value=100)
+            self._set(self.progress_label, text=msg, fg=GREEN)
+            self._set_progress(100)
             self.refresh_list()
         elif msg.startswith("❌"):
             self.add_activity("❌", msg[2:].strip())
-            self.progress_label.config(text=msg, fg=RED)
+            self._set(self.progress_label, text=msg, fg=RED)
         elif msg.startswith("uploading "):
-            self.progress_label.config(text="⬆  " + msg, fg=TEXT)
-            self.progress.config(value=0)
+            self._set(self.progress_label, text="⬆  " + msg, fg=TEXT)
+            self._set_progress(0)
         elif "mounted as" in msg or msg.startswith("Unmounted"):
             self.add_activity("💽", msg)
             self._sync_status()
@@ -903,13 +1132,21 @@ class TelegramDriveApp(tk.Tk):
             "log file below.",
             "TD-MOUNT-05")
 
+    def _set_progress(self, value):
+        value = int(value)
+        if value != self._progress_cache:
+            self._progress_cache = value
+            self.progress.config(value=value)
+
     def set_busy(self, busy):
+        if busy == self.busy and hasattr(self, "buttons"):
+            return
         self.busy = busy
         state = "disabled" if busy else "normal"
         for b in self.buttons:
-            b.config(state=state)
+            self._set(b, state=state)
         if not busy:
-            self.progress.config(value=0)
+            self._set_progress(0)
 
     def run_worker(self, fn):
         """Run fn() in a thread, capturing its print() output to the log."""
@@ -961,11 +1198,10 @@ class TelegramDriveApp(tk.Tk):
                     m = PART_RE.search(payload)
                     if m:
                         part, total = int(m.group(1)), int(m.group(2))
-                        self.progress.config(
-                            value=int(part * 100 / max(total, 1)))
-                        self.progress_label.config(
-                            text=f"⬆  Uploading part {part}/{total}…",
-                            fg=TEXT)
+                        self._set_progress(part * 100 / max(total, 1))
+                        self._set(self.progress_label,
+                                  text=f"⬆  Uploading part {part}/{total}…",
+                                  fg=TEXT)
                 elif kind == "done":
                     self.set_busy(False)
                     self.refresh_list()
@@ -983,6 +1219,52 @@ class TelegramDriveApp(tk.Tk):
                             messagebox.showerror(title, message)
                         else:
                             messagebox.showinfo(title, message)
+                elif kind == "update_available":
+                    version, url = payload
+                    self._update_info = (version, url)
+                    self._set(self.update_label, text=(
+                        f"⬇  TeleDrive update available v{version} "
+                        f"(you have v{APP_VERSION})"))
+                    if not self.update_banner.winfo_ismapped():
+                        self.update_banner.pack(fill="x", pady=(0, 12),
+                                                before=self._stats_frame)
+                    self.notify_user(
+                        "TeleDrive update available",
+                        f"TeleDrive v{version} is available. "
+                        "Open TeleDrive and click Update now.",
+                        allow_popup=False)
+                elif kind == "update_none":
+                    if payload:
+                        messagebox.showinfo(
+                            "TeleDrive is up to date",
+                            f"You have the latest version "
+                            f"(v{APP_VERSION}).")
+                elif kind == "update_error":
+                    messagebox.showerror(
+                        "Could not check for updates",
+                        self.friendly_error(
+                            "Could not check for updates",
+                            "TeleDrive could not reach GitHub to "
+                            "check for updates.",
+                            "No internet connection, or GitHub is "
+                            "temporarily unavailable.",
+                            "Check your internet and try again later. "
+                            "You can also download the latest "
+                            "TeleDrive-Setup.exe from "
+                            "github.com/ckraftindia/TeleDrive/releases",
+                            "TD-UPDATE-01"))
+                elif kind == "update_progress":
+                    done, total = payload
+                    if total:
+                        self._set_progress(done * 100 / total)
+                        self._set(self.progress_label, fg=TEXT, text=(
+                            f"⬇  Downloading update… "
+                            f"{td.human(done)} / {td.human(total)}"))
+                elif kind == "update_reset":
+                    self.update_btn.config(state="normal",
+                                           text="Update now")
+                elif kind == "update_downloaded":
+                    self._launch_setup(payload)
                 elif kind == "watch_done":
                     self.watch_btn.config(text="👁  Watch: OFF")
                     self._sync_status()
@@ -1021,7 +1303,8 @@ class TelegramDriveApp(tk.Tk):
                         self.friendly_mount_error(payload))
         except queue.Empty:
             pass
-        self.after(100, self._poll_queue)
+        # 500ms poll: queue drain only; idle cycles redraw nothing.
+        self.after(500, self._poll_queue)
 
     # ------------------------------------------------------------ actions
     def _persist_config(self, token, chat_id):
@@ -1050,6 +1333,106 @@ class TelegramDriveApp(tk.Tk):
         if cfg["token"] and cfg["chat_id"]:
             self._persist_config(cfg["token"], cfg["chat_id"])
 
+    # ------------------------------------------------------------ updates
+    def check_for_updates(self, manual=False):
+        """Background GitHub release check. Silent unless manual or
+        an update exists. Records last-check time (once/day auto)."""
+        def work():
+            try:
+                version, url = fetch_latest_release()
+            except Exception:
+                if manual:
+                    self.q.put(("update_error", None))
+                return
+            try:
+                cfg = load_config()
+                cfg["last_update_check"] = time.time()
+                config_path().write_text(json.dumps(cfg, indent=2),
+                                         encoding="utf-8")
+            except OSError:
+                pass
+            if version and url and is_newer_version(version):
+                self.q.put(("update_available", (version, url)))
+            elif manual:
+                self.q.put(("update_none", True))
+        threading.Thread(target=work, daemon=True).start()
+        if manual:
+            self.log("Checking for updates...")
+
+    def on_update_now(self):
+        if not self._update_info:
+            self.check_for_updates(manual=True)
+            return
+        version, url = self._update_info
+        self.update_btn.config(state="disabled", text="Downloading...")
+        self.log(f"Downloading TeleDrive v{version} update...")
+
+        def work():
+            try:
+                import tempfile
+                dest = Path(tempfile.gettempdir()) / UPDATE_ASSET
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": f"TeleDrive/{APP_VERSION}"})
+                with urllib.request.urlopen(req, timeout=60) as r, \
+                        open(dest, "wb") as out:
+                    total = int(r.headers.get("Content-Length") or 0)
+                    done = 0
+                    while True:
+                        chunk = r.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        done += len(chunk)
+                        self.q.put(("update_progress", (done, total)))
+                if total and done < total:
+                    raise OSError("download incomplete")
+                self.q.put(("update_downloaded", str(dest)))
+            except Exception:
+                tdm.file_log(app_dir(), "UPDATE DOWNLOAD:\n"
+                             + traceback.format_exc())
+                self.q.put(("log",
+                            "❌ Update download failed. Check your "
+                            "internet and click Update now again, or "
+                            "download TeleDrive-Setup.exe from "
+                            "github.com/ckraftindia/TeleDrive/releases "
+                            "(TD-UPDATE-02)"))
+                self.q.put(("update_reset", None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _launch_setup(self, setup_path):
+        """Run downloaded Setup. It preserves config/index and stops
+        the running app; unmount cleanly first when possible."""
+        self.log("Update downloaded. Starting TeleDrive Setup...")
+        self._set(self.progress_label,
+                  text="⬇  Update downloaded — Setup is starting…",
+                  fg=GREEN)
+        try:
+            if self.mount is not None and self.mount.mounted:
+                self.mount.stop()
+                self.mount = None
+        except Exception:
+            pass  # installer also stops the app before updating
+        try:
+            import subprocess
+            subprocess.Popen([setup_path], close_fds=True)
+        except OSError:
+            messagebox.showerror(
+                "Could not start Setup",
+                self.friendly_error(
+                    "Could not start Setup",
+                    "The update downloaded but Setup would not start.",
+                    "Antivirus may have blocked it, or the download "
+                    "was incomplete.",
+                    f"Run {setup_path} manually (More info > "
+                    "Run anyway if SmartScreen asks), or download "
+                    "TeleDrive-Setup.exe from "
+                    "github.com/ckraftindia/TeleDrive/releases",
+                    "TD-UPDATE-03"))
+            self.update_btn.config(state="normal", text="Update now")
+            return
+        # Setup will stop/replace this app; exit so files unlock.
+        self.after(800, self.exit_app)
+
     def on_save_config(self):
         creds = self.get_credentials()
         if not creds:
@@ -1059,24 +1442,38 @@ class TelegramDriveApp(tk.Tk):
         self.log(f"Config saved to {config_path()}")
         self.log(apply_startup(self.startup_var.get()))
 
-    def refresh_list(self):
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+    def refresh_list(self, force=False):
+        """Rebuild the table only when the index actually changed.
+        Selection and scroll position survive a refresh."""
         try:
             files = td.load_index()["files"]
         except SystemExit as e:
             self.log(str(e))
             return
+        sig = tuple(sorted(
+            (name, e["size"], len(e["chunks"]), e.get("uploaded_at", ""))
+            for name, e in files.items()))
+        if not force and sig == self._list_sig:
+            return
+        self._list_sig = sig
+        selected = self.tree.selection()
+        scroll = self.tree.yview()
+        for item in self.tree.get_children():
+            self.tree.delete(item)
         for i, name in enumerate(sorted(files)):
             e = files[name]
             self.tree.insert("", "end", iid=name, text=name,
                              tags=("even" if i % 2 else "odd",), values=(
                 td.human(e["size"]), len(e["chunks"]),
                 e.get("uploaded_at", "")))
+        keep = [iid for iid in selected if self.tree.exists(iid)]
+        if keep:
+            self.tree.selection_set(keep)
+        self.tree.yview_moveto(scroll[0])
         if hasattr(self, "stat_labels"):
-            self.stat_labels["files"].config(text=str(len(files)))
-            self.stat_labels["size"].config(
-                text=td.human(sum(e["size"] for e in files.values())))
+            self._set(self.stat_labels["files"], text=str(len(files)))
+            self._set(self.stat_labels["size"], text=td.human(
+                sum(e["size"] for e in files.values())))
         if files and not self.activity_items:
             recent = sorted(files.values(),
                             key=lambda e: e.get("uploaded_at", ""),
@@ -1396,6 +1793,7 @@ class TelegramDriveApp(tk.Tk):
 
 
 def main():
+    enable_dpi_awareness()
     if not acquire_single_instance():
         # Already running (probably in the tray) - don't double-mount.
         try:

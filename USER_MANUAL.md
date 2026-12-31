@@ -1,5 +1,7 @@
 # TeleDrive — User Manual
 
+
+> **Version 1.0.1** — UI flicker fix (cached gradient/status, debounced resize), FHD/HiDPI refined interface, proper uninstaller (Start Menu + Windows Settings > Apps), and in-app updates. Note: v1.0.0 has no updater, so install v1.0.1 once manually from GitHub Releases; future updates arrive in-app (banner + **Update now**, or sidebar **Check for updates**).
 **by CKraft**
 
 ![CKraft logo](logo.png)
@@ -16,12 +18,13 @@ Your files stay in your channel, under your bot. Only you should have access to 
 
 ## Single-file installer (recommended)
 
-TeleDrive can be installed from one single file, like normal Windows apps:
+TeleDrive is installed from one single file, like normal Windows apps. You do not need the zip, Python, or any build step.
 
-- Build it once on a Windows PC: unzip the package and double-click build_installer.bat. It creates dist\TeleDrive-Setup.exe with the whole app bundled inside. This one build must happen on Windows.
-- Run TeleDrive-Setup.exe. The wizard shows Welcome, then asks where to save TeleDrive system files (app, logs, config, file index, cache). The default folder is AppData\Local\TeleDrive; use Browse to choose another folder.
+- Download **TeleDrive-Setup.exe** from the Releases page: https://github.com/ckraftindia/TeleDrive/releases
+- Double-click TeleDrive-Setup.exe. If Windows SmartScreen warns because the app is unsigned, click "More info", then "Run anyway".
+- The wizard shows Welcome, then asks where to save TeleDrive system files (app, logs, config, file index, cache). The default folder is AppData\Local\TeleDrive; use Browse to choose another folder.
 - Tick your options: Create a desktop shortcut; Run on start (select for running it all the time you turn on the PC); Create a Start Menu shortcut; Launch TeleDrive when finished.
-- Click Install. Progress and a log are shown while Python 3.11 / WinFsp are installed if missing, the app is built, and system files are copied to your chosen folder. Existing config, index, cache and logs are kept.
+- Click Install. Progress and a log are shown while Python 3.11 / WinFsp are installed if missing, the app is set up, and system files are copied to your chosen folder. Existing config, index, cache and logs are kept.
 - Finish shows the installed location. Launch TeleDrive, paste Bot Token + Chat ID, Save Config, Mount Drive.
 
 If anything fails, you get a friendly message: what failed, likely cause, what to do next, an error code, and the install.log path in your install folder, with Retry and Close buttons.
@@ -229,3 +232,12 @@ Only if they are in your private channel or get your bot token. Keep the channel
 - Telegram's terms apply. Do not use TeleDrive for bulk abuse or illegal content.
 TeleDrive by CKraft — Crafting Digital Possibilities.
 
+
+
+## Uninstall
+
+Use **Windows Settings > Apps > TeleDrive > Uninstall**, or Start Menu > **Uninstall TeleDrive**, or `TeleDrive-Uninstall.exe` in the install folder. It asks whether to keep your config/file index/cache (default: keep, recommended) and never deletes files in Telegram.
+
+## Updates
+
+TeleDrive checks GitHub (ckraftindia/TeleDrive) for a newer release once a day, silently if offline. If one exists, a banner offers **Update now** — it downloads TeleDrive-Setup.exe and runs it; your config and file index are preserved. You can also click **Check for updates** in the sidebar any time.
