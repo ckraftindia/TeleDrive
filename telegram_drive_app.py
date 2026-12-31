@@ -1,0 +1,1418 @@
+#!/usr/bin/env python3
+"""
+telegram_drive_app.py - TeleDrive by CKraft, GUI (Windows .exe via PyInstaller).
+
+Tkinter GUI. Reuses telegram_drive.py logic
+(official Telegram Bot API only, 19 MB chunks, SHA-256 verified downloads).
+
+Config is saved to telegram_drive_config.json NEXT TO the .exe (or next to
+this script when run as .py). The bot token is typed into the masked field
+in this window only - never paste it into chat.
+
+Permanent mount: closing the window (X) minimizes to the system tray and
+the drive stays mounted. Tray menu -> Exit truly unmounts and quits.
+With "Start with Windows + auto-mount" on (default), the app launches at
+Windows login and mounts automatically if config is saved.
+"""
+import contextlib
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import traceback
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import telegram_drive as td
+import telegram_drive_mount as tdm
+
+CONFIG_NAME = "telegram_drive_config.json"
+
+# --- CKraft logo palette -------------------------------------------------
+# Extracted from the supplied CKraft logo: purple, black, white.
+BG       = "#050508"   # window background (CKraft black)
+BLACK    = "#000000"
+CARD     = "#0A0A0F"   # card sections (near-black surface)
+CARD_HI  = "#12121A"   # hover / raised surface
+ENTRY_BG = "#000000"
+BORDER   = "#262633"
+TEXT     = "#FFFFFF"
+MUTED    = "#A7A7B8"
+ACCENT   = "#8220FF"   # CKraft purple (primary)
+ACCENT_H = "#9D4DFF"   # lighter purple (hover)
+GREEN    = "#31C453"   # success status dot only
+RED      = "#E5534B"   # error status dot only
+FONT     = "Segoe UI"
+
+
+def app_dir():
+    """Folder containing the .exe when frozen, else this script."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+APP_NAME = "TeleDrive"
+APP_BYLINE = "by CKraft"
+
+
+def resource_path(name):
+    """Bundled resource (PyInstaller _MEIPASS) or next to the app."""
+    bundled = Path(getattr(sys, "_MEIPASS", "")) / name
+    if bundled.exists():
+        return bundled
+    return app_dir() / name
+
+
+def load_logo_image(size):
+    """TeleDrive logo as a Tk image at size x size, or None."""
+    path = resource_path("logo.png")
+    if not path.exists():
+        return None
+    try:
+        from PIL import Image, ImageTk
+        img = Image.open(path).convert("RGBA").resize(
+            (size, size), Image.LANCZOS)
+        return ImageTk.PhotoImage(img)
+    except Exception:
+        pass
+    try:
+        img = tk.PhotoImage(file=str(path))
+        factor = max(1, img.width() // size)
+        return img.subsample(factor, factor)
+    except Exception:
+        return None
+
+
+def load_image_width(name, width):
+    """Bundled image as a Tk image scaled to width, aspect kept."""
+    path = resource_path(name)
+    if not path.exists():
+        return None
+    try:
+        from PIL import Image, ImageTk
+        img = Image.open(path).convert("RGBA")
+        h = max(1, int(img.height * width / img.width))
+        return ImageTk.PhotoImage(
+            img.resize((width, h), Image.LANCZOS))
+    except Exception:
+        return None
+
+
+# Keep the file index next to the exe too (PyInstaller onefile extracts
+# __file__ to a temp folder, so telegram_drive's default would be lost).
+td.index_path = lambda: app_dir() / td.INDEX_NAME
+
+
+def _install_crash_logging():
+    """Send unhandled exceptions to telegram_drive.log instead of
+    vanishing (windowed .exe has no console to print to)."""
+    def hook(exc_type, exc, tb):
+        tdm.file_log(app_dir(), "UNHANDLED:\n" + "".join(
+            traceback.format_exception(exc_type, exc, tb)))
+    sys.excepthook = hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = lambda a: hook(
+            a.exc_type, a.exc_value, a.exc_traceback)
+
+
+_install_crash_logging()
+
+
+def config_path():
+    return app_dir() / CONFIG_NAME
+
+
+def load_config():
+    cfg = {"token": "", "chat_id": "", "startup": True, "letter": "T",
+           "post_manifest": False}
+    p = config_path()
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            cfg["token"] = str(data.get("token", ""))
+            cfg["chat_id"] = str(data.get("chat_id", ""))
+            cfg["startup"] = bool(data.get("startup", True))
+            cfg["post_manifest"] = bool(data.get("post_manifest", False))
+            letter = str(data.get("letter", "T")).strip().upper()[:1]
+            if letter.isalpha():
+                cfg["letter"] = letter
+        except (json.JSONDecodeError, OSError):
+            pass
+    # Environment variables (CLI setup) fill any blanks.
+    cfg["token"] = cfg["token"] or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    cfg["chat_id"] = cfg["chat_id"] or os.environ.get("TELEGRAM_CHAT_ID", "")
+    return cfg
+
+
+def save_config(token, chat_id, startup=None, letter=None,
+                post_manifest=None):
+    cfg = load_config()
+    cfg["token"] = token
+    cfg["chat_id"] = chat_id
+    if startup is not None:
+        cfg["startup"] = bool(startup)
+    if letter:
+        cfg["letter"] = str(letter).strip().upper()[:1] or "T"
+    if post_manifest is not None:
+        cfg["post_manifest"] = bool(post_manifest)
+    config_path().write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
+
+
+# ------------------------------------------------------- Windows startup
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "TelegramDrive"
+
+
+def startup_command():
+    """Command Windows runs at login: the exe, or pythonw + this script."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    exe = pythonw if pythonw.exists() else Path(sys.executable)
+    return f'"{exe}" "{Path(__file__).resolve()}"'
+
+
+def apply_startup(enabled):
+    """Add/remove the HKCU Run entry. Returns a status string.
+    No-op (with explanation) off Windows."""
+    if sys.platform != "win32":
+        return "Start-with-Windows is Windows-only; skipped here."
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ,
+                                  startup_command())
+                return "Will start with Windows and auto-mount at login."
+            try:
+                winreg.DeleteValue(key, RUN_NAME)
+            except FileNotFoundError:
+                pass
+            return "Removed from Windows startup."
+    except OSError as e:
+        return f"Could not update Windows startup: {e}"
+
+
+def startup_enabled():
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, RUN_NAME)
+        return True
+    except OSError:
+        return False
+
+
+# ------------------------------------------------------- single instance
+_mutex_handle = None
+
+
+def acquire_single_instance():
+    """True if we are the only copy. Windows named mutex; lock file else."""
+    global _mutex_handle
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            _mutex_handle = kernel32.CreateMutexW(
+                None, False, "TelegramDriveSingleInstance")
+            return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+        except Exception:
+            return True
+    try:
+        import fcntl
+        _mutex_handle = open(app_dir() / ".telegram_drive.lock", "w")
+        fcntl.flock(_mutex_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (OSError, ImportError):
+        return False
+
+
+# ------------------------------------------------------- tray icon image
+def make_tray_image():
+    """Tray icon from logo.png (same artwork as exe/header).
+    Falls back to a drawn CKraft-purple circle + paper plane if no logo/Pillow."""
+    path = resource_path("logo.png")
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    if path.exists():
+        try:
+            return Image.open(path).convert("RGBA").resize(
+                (64, 64), Image.LANCZOS)
+        except Exception:
+            pass
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse([2, 2, 62, 62], fill=(130, 32, 255, 255))  # #8220FF
+    d.polygon([(14, 32), (50, 16), (38, 50), (30, 38)],
+              fill=(255, 255, 255, 255))
+    d.polygon([(30, 38), (38, 50), (34, 34)], fill=(157, 77, 255, 255))  # #9D4DFF
+    return img
+
+
+class QueueWriter:
+    """File-like object that sends print() output to the GUI log queue."""
+
+    def __init__(self, q):
+        self.q = q
+        self.buf = ""
+
+    def write(self, text):
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            if line.strip():
+                self.q.put(("log", line.rstrip()))
+        return len(text)
+
+    def flush(self):
+        if self.buf.strip():
+            self.q.put(("log", self.buf.rstrip()))
+        self.buf = ""
+
+
+PART_RE = re.compile(r"part (\d+)/(\d+)")
+
+
+class TelegramDriveApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("TeleDrive • by CKraft")
+        self.configure(bg=BG)
+        # Responsive layout (sidebar fixed, main column + files table
+        # expand to fill), starting at a size that fits the screen.
+        self.minsize(900, 640)
+        self.update_idletasks()
+        w = min(1040, max(900, self.winfo_screenwidth() - 40))
+        h = min(880, max(640, self.winfo_screenheight() - 80))
+        x = max(0, (self.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.winfo_screenheight() - h) // 2)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
+        self.q = queue.Queue()
+        self.busy = False
+        self.watch_stop = threading.Event()
+        self.watch_thread = None
+        self.mount = None
+        self.tray = None
+        self._tray_notified = False
+        self._exiting = False
+        self._logo_refs = []
+        self.activity_items = []
+        self._activity_wrap = 250
+
+        cfg = load_config()
+        self._build_ui(cfg)
+        _icon = load_logo_image(64)
+        if _icon is not None:
+            self._logo_refs.append(_icon)
+            try:
+                self.iconphoto(True, _icon)
+            except tk.TclError:
+                pass
+        self.refresh_list()
+        self.log(f"Debug log: {tdm.log_file_path(app_dir())} "
+                 "(send this file if the drive crashes)")
+        self.after(100, self._poll_queue)
+        self.after(5000, self._mount_watchdog)
+        if cfg["token"] and cfg["chat_id"]:
+            self.log("Config loaded. Ready.")
+        else:
+            self.log("First time? Paste your Bot Token and Chat ID above, "
+                     "click Save Config. See README.md for setup.")
+        self._start_tray()
+        # Auto-mount on start (Windows login launch) if config saved.
+        if (sys.platform == "win32" and cfg["token"] and cfg["chat_id"]
+                and cfg.get("startup", True)
+                and not os.environ.get("TELEGRAM_DRIVE_NO_AUTOMOUNT")):
+            self.log("Auto-mounting drive...")
+            self.after(600, self.on_toggle_mount)
+
+    # ------------------------------------------------------------ UI
+    def _styles(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure("TCombobox", fieldbackground=ENTRY_BG, background=CARD_HI,
+                     foreground=TEXT, arrowcolor=ACCENT, bordercolor=BORDER,
+                     lightcolor=BORDER, darkcolor=BORDER, padding=4,
+                     font=(FONT, 10))
+        st.map("TCombobox",
+               fieldbackground=[("readonly", ENTRY_BG), ("disabled", CARD)],
+               foreground=[("readonly", TEXT), ("disabled", MUTED)])
+        st.configure("Treeview", background=CARD, fieldbackground=CARD,
+                     foreground=TEXT, borderwidth=0, rowheight=27,
+                     font=(FONT, 10))
+        st.configure("Treeview.Heading", background=CARD_HI, foreground=MUTED,
+                     borderwidth=0, font=(FONT, 9, "bold"), padding=(8, 6))
+        st.map("Treeview", background=[("selected", ACCENT)],
+               foreground=[("selected", "white")])
+        st.map("Treeview.Heading", background=[("active", CARD_HI)])
+        st.configure("Accent.Horizontal.TProgressbar", troughcolor=ENTRY_BG,
+                     background=ACCENT, borderwidth=0, thickness=10)
+        st.configure("Dark.Vertical.TScrollbar", background=CARD_HI,
+                     troughcolor=CARD, borderwidth=0, arrowcolor=MUTED)
+        st.configure("Dark.TCheckbutton", background=CARD, foreground=MUTED,
+                     font=(FONT, 9))
+        st.map("Dark.TCheckbutton", background=[("active", CARD)],
+               foreground=[("active", TEXT)])
+
+    def _card(self, parent, title=None, accent=False):
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER,
+                         highlightthickness=1)
+        if accent:
+            tk.Frame(outer, bg=ACCENT, height=3).pack(fill="x")
+        if title:
+            tk.Label(outer, text=title.upper(), bg=CARD, fg=MUTED,
+                     font=(FONT, 8, "bold")).pack(
+                         anchor="w", padx=14, pady=(10, 2))
+        body = tk.Frame(outer, bg=CARD)
+        body.pack(fill="both", expand=True, padx=14,
+                  pady=(2, 12) if title else 12)
+        outer.body = body
+        return body
+
+    def _button(self, parent, text, command, primary=False, big=False,
+                sidebar=False):
+        bg = ACCENT if primary else ("#12121A" if sidebar else CARD_HI)
+        hover = ACCENT_H if primary else "#262633"
+        b = tk.Button(parent, text=text, command=command, bg=bg, fg="white",
+                      activebackground=hover, activeforeground="white",
+                      disabledforeground=MUTED, relief="flat", bd=0,
+                      cursor="hand2", anchor="w" if sidebar else "center",
+                      font=(FONT, 11 if big else 10,
+                            "bold" if primary else "normal"),
+                      padx=22 if big else 14, pady=10 if big else 7)
+        b.bind("<Enter>", lambda e: b.config(bg=hover)
+               if str(b["state"]) != "disabled" else None)
+        b.bind("<Leave>", lambda e: b.config(bg=bg))
+        return b
+
+    def _entry(self, parent, var, show=""):
+        return tk.Entry(parent, textvariable=var, show=show, bg=ENTRY_BG,
+                        fg=TEXT, insertbackground=ACCENT, relief="flat",
+                        highlightbackground=BORDER, highlightcolor=ACCENT,
+                        highlightthickness=1, font=(FONT, 10), width=30)
+
+    def _pill(self, parent, text, bg=ACCENT, fg=TEXT):
+        return tk.Label(parent, text=text, bg=bg, fg=fg,
+                        font=(FONT, 8, "bold"), padx=10, pady=3)
+
+    def _gradient(self, canvas, w, h, c1, c2):
+        canvas.delete("grad")
+        def rgb(c):
+            return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
+        a, b = rgb(c1), rgb(c2)
+        steps = max(2, w // 4)
+        for i in range(steps):
+            t = i / (steps - 1)
+            col = "#%02x%02x%02x" % tuple(
+                int(a[j] + (b[j] - a[j]) * t) for j in range(3))
+            x0 = int(i * w / steps)
+            x1 = int((i + 1) * w / steps) + 1
+            canvas.create_rectangle(x0, 0, x1, h, fill=col, outline="",
+                                    tags="grad")
+        canvas.tag_lower("grad")
+
+    def _build_ui(self, cfg):
+        self._styles()
+        self.buttons = []
+        self.activity_items = []
+
+        root = tk.Frame(self, bg=BG)
+        root.pack(fill="both", expand=True)
+
+        # ---------- sidebar ----------
+        side = tk.Frame(root, bg="#050508", width=228)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Frame(side, bg=ACCENT, width=3).pack(side="right", fill="y")
+        logo = load_image_width("ckraft-mark.png", 150)
+        if logo is not None:
+            self._logo_refs.append(logo)
+            tk.Label(side, image=logo, bg="#050508").pack(pady=(24, 10))
+        else:
+            tk.Label(side, text="CK", bg=ACCENT, fg="white",
+                     font=(FONT, 26, "bold"), width=3).pack(pady=(22, 8))
+        tk.Label(side, text="TeleDrive", bg="#050508", fg="white",
+                 font=(FONT, 20, "bold")).pack()
+        tk.Label(side, text="by CKraft", bg="#050508", fg="#9D4DFF",
+                 font=(FONT, 9, "bold")).pack(pady=(1, 4))
+        tk.Label(side, text="Your Telegram channel\nas a Windows disk",
+                 bg="#050508", fg=MUTED, font=(FONT, 9),
+                 justify="center").pack(pady=(0, 16))
+        self.side_mount_pill = self._pill(side, "○  NOT MOUNTED")
+        self.side_mount_pill.pack(pady=(0, 6))
+        self.side_conn_pill = self._pill(side, "○  NOT CONFIGURED")
+        self.side_conn_pill.pack(pady=(0, 18))
+        for text, cmd in [("⬆   Upload File", self.on_upload_file),
+                          ("🗂   Upload Folder", self.on_upload_folder),
+                          ("👁   Watch Folder", self.on_toggle_watch),
+                          ("↻   Refresh Files", self.refresh_list)]:
+            b = self._button(side, text, cmd, sidebar=True)
+            b.pack(fill="x", padx=16, pady=3)
+            if "Watch" not in text:
+                self.buttons.append(b)
+            else:
+                self.side_watch_btn = b
+        tk.Label(side, text="Official Bot API only\nNo third-party storage",
+                 bg="#050508", fg="#A7A7B8", font=(FONT, 8),
+                 justify="center").pack(side="bottom", pady=(0, 10))
+        wordmark = load_image_width("ckraft-wordmark.png", 176)
+        if wordmark is not None:
+            self._logo_refs.append(wordmark)
+            tk.Label(side, image=wordmark, bg="#050508").pack(
+                side="bottom", pady=(16, 4))
+        else:
+            tk.Label(side, text="TeleDrive • by CKraft",
+                     bg="#050508", fg=MUTED, font=(FONT, 8, "bold")
+                     ).pack(side="bottom", pady=(14, 2))
+
+        # ---------- main column ----------
+        main = tk.Frame(root, bg=BG)
+        main.pack(side="left", fill="both", expand=True, padx=16, pady=14)
+
+        # Hero: gradient drive status
+        hero = tk.Canvas(main, height=116, bg="#000000",
+                         highlightthickness=0)
+        hero.pack(fill="x", pady=(0, 12))
+        self.hero = hero
+        hero_logo = load_logo_image(72)
+        if hero_logo is not None:
+            self._logo_refs.append(hero_logo)
+            hero.create_image(52, 58, image=hero_logo)
+        self.hero_title = hero.create_text(
+            104, 36, anchor="w", fill="white",
+            font=(FONT, 24, "bold"),
+            text=f"{cfg.get('letter', 'T')}:  TeleDrive")
+        self.hero_sub = hero.create_text(
+            106, 68, anchor="w", fill="#FFFFFF", font=(FONT, 10),
+            text="Not mounted — click Mount Drive to add it to Explorer")
+        hero.create_text(106, 92, anchor="w", fill="#FFFFFF",
+                         font=(FONT, 8, "bold"),
+                         text="BY CKRAFT")
+        self.mount_btn = self._button(hero, "▶  Mount Drive",
+                                      self.on_toggle_mount,
+                                      primary=True, big=True)
+        self._hero_btn_win = hero.create_window(
+            700, 38, anchor="e", window=self.mount_btn)
+        self.letter_var = tk.StringVar(value=cfg.get("letter", "T"))
+        self.letter_box = ttk.Combobox(
+            hero, textvariable=self.letter_var, width=4,
+            values=[chr(c) for c in range(ord("D"), ord("Z") + 1)],
+            state="readonly")
+        self._hero_letter_win = hero.create_window(
+            700, 84, anchor="e", window=self.letter_box)
+        self._hero_letter_lbl = hero.create_text(
+            648, 84, anchor="e", fill="#FFFFFF", font=(FONT, 9),
+            text="Drive letter")
+        hero.bind("<Configure>", self._hero_resize)
+        # hidden compat widgets (status text/dot used by mount code)
+        self.mount_dot = tk.Label(main, text="●", bg=BG, fg=MUTED)
+        self.mount_status = tk.Label(main, text="Not mounted", bg=BG,
+                                     fg=MUTED)
+        self.letter_var.trace_add("write", lambda *a: self._sync_status())
+
+        # Stats row
+        stats = tk.Frame(main, bg=BG)
+        stats.pack(fill="x", pady=(0, 12))
+        self.stat_labels = {}
+        for i, (key, icon, label) in enumerate([
+                ("files", "🗂", "FILES STORED"),
+                ("size", "☁", "TOTAL STORED"),
+                ("watch", "👁", "WATCH FOLDER")]):
+            card = tk.Frame(stats, bg=CARD, highlightbackground=BORDER,
+                            highlightthickness=1)
+            card.pack(side="left", fill="x", expand=True,
+                      padx=(0, 10) if i < 2 else 0)
+            tk.Frame(card, bg=ACCENT, height=3).pack(fill="x")
+            tk.Label(card, text=f"{icon}  {label}", bg=CARD, fg=MUTED,
+                     font=(FONT, 8, "bold")).pack(anchor="w", padx=12,
+                                                   pady=(8, 0))
+            val = tk.Label(card, text="—", bg=CARD, fg=TEXT,
+                           font=(FONT, 16, "bold"))
+            val.pack(anchor="w", padx=12, pady=(0, 8))
+            self.stat_labels[key] = val
+        self.stat_labels["watch"].config(text="Off", font=(FONT, 13, "bold"))
+
+        # Middle: connection/actions | activity/progress
+        mid = tk.Frame(main, bg=BG)
+        mid.pack(fill="x", pady=(0, 12))
+        mid.columnconfigure(0, weight=5)
+        mid.columnconfigure(1, weight=3)
+        left = tk.Frame(mid, bg=BG)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        right = tk.Frame(mid, bg=BG)
+        right.grid(row=0, column=1, sticky="nsew")
+
+        conn = self._card(left, "🔐  Connection", accent=True)
+        conn.master.pack(fill="x", pady=(0, 10))
+        conn.columnconfigure(1, weight=1)
+        tk.Label(conn, text="Bot Token", bg=CARD, fg=MUTED,
+                 font=(FONT, 10)).grid(row=0, column=0, sticky="w", pady=3)
+        self.token_var = tk.StringVar(value=cfg["token"])
+        self.token_entry = self._entry(conn, self.token_var, show="•")
+        self.token_entry.grid(row=0, column=1, sticky="ew", padx=10,
+                              pady=3, ipady=5)
+        self.show_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(conn, text="Show", variable=self.show_var,
+                        style="Dark.TCheckbutton",
+                        command=self._toggle_show).grid(row=0, column=2)
+        tk.Label(conn, text="Chat ID", bg=CARD, fg=MUTED,
+                 font=(FONT, 10)).grid(row=1, column=0, sticky="w", pady=3)
+        self.chat_var = tk.StringVar(value=cfg["chat_id"])
+        self._entry(conn, self.chat_var).grid(
+            row=1, column=1, sticky="ew", padx=10, pady=3, ipady=5)
+        self._button(conn, "Save Config", self.on_save_config,
+                     primary=True).grid(row=1, column=2)
+        status_row = tk.Frame(conn, bg=CARD)
+        status_row.grid(row=2, column=0, columnspan=3, sticky="w",
+                        pady=(5, 0))
+        self.conn_dot = tk.Label(status_row, text="●", bg=CARD, fg=MUTED,
+                                 font=(FONT, 10))
+        self.conn_dot.pack(side="left")
+        self.conn_status = tk.Label(status_row, text="", bg=CARD, fg=MUTED,
+                                    font=(FONT, 9))
+        self.conn_status.pack(side="left", padx=4)
+
+        opts = self._card(left, "⚙  Options")
+        opts.master.pack(fill="x")
+        self.startup_var = tk.BooleanVar(value=cfg.get("startup", True))
+        ttk.Checkbutton(
+            opts, text="Start with Windows + auto-mount (close = tray)",
+            variable=self.startup_var, style="Dark.TCheckbutton",
+            command=self._on_startup_toggle).pack(anchor="w", pady=2)
+        self.manifest_var = tk.BooleanVar(
+            value=cfg.get("post_manifest", False))
+        ttk.Checkbutton(
+            opts, text="Post recovery manifest (off = clean channel)",
+            variable=self.manifest_var, style="Dark.TCheckbutton",
+            command=self._on_manifest_toggle).pack(anchor="w", pady=2)
+        actions = tk.Frame(opts, bg=CARD)
+        actions.pack(fill="x", pady=(8, 0))
+        for text, cmd in [("⬇  Download", self.on_download)]:
+            b = self._button(actions, text, cmd)
+            b.pack(side="left", padx=(0, 8))
+            self.buttons.append(b)
+        self.watch_btn = self._button(actions, "👁  Watch: OFF",
+                                      self.on_toggle_watch)
+        self.watch_btn.pack(side="left")
+
+        prog = self._card(right, "⬆  Transfer", accent=True)
+        prog.master.pack(fill="x", pady=(0, 10))
+        self.progress_label = tk.Label(
+            prog, text="No transfer running", bg=CARD, fg=MUTED,
+            font=(FONT, 9), anchor="w", wraplength=300,
+            justify="left")
+        self.progress_label.pack(fill="x", pady=(2, 6))
+        self.progress = ttk.Progressbar(
+            prog, mode="determinate", maximum=100,
+            style="Accent.Horizontal.TProgressbar")
+        self.progress.pack(fill="x")
+
+        act = self._card(right, "🕘  Recent activity")
+        act.master.pack(fill="both", expand=True)
+        self.activity_frame = tk.Frame(act, bg=CARD)
+        self.activity_frame.pack(fill="both", expand=True)
+        self._activity_wrap = 250
+        act.master.bind(
+            "<Configure>",
+            lambda e: self._on_activity_resize(e.width))
+        self._render_activity()
+
+        # Files table
+        files_outer = tk.Frame(main, bg=CARD, highlightbackground=BORDER,
+                               highlightthickness=1)
+        files_outer.pack(fill="both", expand=True, pady=(0, 10))
+        tk.Frame(files_outer, bg=ACCENT, height=3).pack(fill="x")
+        tk.Label(files_outer, text="🗂  FILES IN YOUR TELEDRIVE", bg=CARD,
+                 fg=MUTED, font=(FONT, 8, "bold")).pack(
+                     anchor="w", padx=14, pady=(9, 4))
+        table = tk.Frame(files_outer, bg=CARD)
+        table.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.tree = ttk.Treeview(
+            table, columns=("size", "parts", "uploaded"),
+            show="tree headings", selectmode="browse", height=5)
+        self.tree.heading("#0", text="Name")
+        self.tree.heading("size", text="Size")
+        self.tree.heading("parts", text="Parts")
+        self.tree.heading("uploaded", text="Uploaded")
+        self.tree.column("#0", width=380, minwidth=220, stretch=True)
+        self.tree.column("size", width=110, anchor="e", stretch=False)
+        self.tree.column("parts", width=70, anchor="center", stretch=False)
+        self.tree.column("uploaded", width=170, stretch=False)
+        self.tree.tag_configure("odd", background=CARD)
+        self.tree.tag_configure("even", background="#12121A")
+        scroll = ttk.Scrollbar(table, orient="vertical",
+                               style="Dark.Vertical.TScrollbar",
+                               command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        # Collapsible log
+        log_head = tk.Frame(main, bg=BG)
+        log_head.pack(fill="x")
+        self.log_toggle_btn = self._button(
+            log_head, "▾  Status log", self._toggle_log)
+        self.log_toggle_btn.pack(side="left")
+        tk.Label(log_head, text="TeleDrive • by CKraft", bg=BG,
+                 fg="#A7A7B8", font=(FONT, 8)).pack(side="right")
+        self.log_outer = tk.Frame(main, bg=CARD,
+                                  highlightbackground=BORDER,
+                                  highlightthickness=1)
+        self.log_outer.pack(fill="x", pady=(6, 0))
+        self.log_text = tk.Text(self.log_outer, height=4, state="disabled",
+                                wrap="word", bg=ENTRY_BG, fg="#FFFFFF",
+                                relief="flat", padx=10, pady=8,
+                                font=("Consolas", 9))
+        self.log_text.pack(fill="x", padx=8, pady=8)
+        self.log_outer.pack_forget()  # collapsed by default
+        self._log_visible = False
+
+        self.token_var.trace_add("write",
+                                 lambda *a: self._update_conn_status())
+        self.chat_var.trace_add("write",
+                                lambda *a: self._update_conn_status())
+        self._update_conn_status()
+        self._sync_status()
+
+    def _hero_resize(self, event):
+        w, h = event.width, event.height
+        self._gradient(self.hero, w, h, ACCENT, BLACK)
+        self.hero.coords(self._hero_btn_win, w - 22, 38)
+        self.hero.coords(self._hero_letter_win, w - 22, 84)
+        self.hero.coords(self._hero_letter_lbl, w - 78, 84)
+
+    def _toggle_log(self):
+        if self._log_visible:
+            self.log_outer.pack_forget()
+            self.log_toggle_btn.config(text="▸  Status log")
+        else:
+            self.log_outer.pack(fill="x", pady=(6, 0))
+            self.log_toggle_btn.config(text="▾  Status log")
+        self._log_visible = not self._log_visible
+
+    def _on_activity_resize(self, width):
+        wrap = max(180, width - 110)
+        if abs(wrap - getattr(self, "_activity_wrap", 250)) > 24:
+            self._activity_wrap = wrap
+            if hasattr(self, "progress_label"):
+                self.progress_label.config(wraplength=wrap + 40)
+            self._render_activity()
+
+    def _render_activity(self):
+        if not hasattr(self, "activity_frame"):
+            return
+        for w in self.activity_frame.winfo_children():
+            w.destroy()
+        items = self.activity_items[:6]
+        if not items:
+            tk.Label(self.activity_frame,
+                     text="Nothing yet — uploads and\nmount events appear here.",
+                     bg=CARD, fg=MUTED, font=(FONT, 9),
+                     justify="left").pack(anchor="w", pady=4)
+            return
+        for when, icon, text in items:
+            row = tk.Frame(self.activity_frame, bg=CARD)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=icon, bg=CARD, font=(FONT, 10)
+                     ).pack(side="left")
+            tk.Label(row, text=text, bg=CARD, fg=TEXT, font=(FONT, 9),
+                     anchor="w", wraplength=self._activity_wrap, justify="left"
+                     ).pack(side="left", padx=6, fill="x", expand=True)
+            tk.Label(row, text=when, bg=CARD, fg=MUTED, font=(FONT, 8)
+                     ).pack(side="right")
+
+    def add_activity(self, icon, text):
+        when = time.strftime("%H:%M")
+        self.activity_items.insert(0, (when, icon, text))
+        self.activity_items = self.activity_items[:12]
+        self._render_activity()
+
+    def _sync_status(self):
+        """Hero + sidebar pills + stats from current state."""
+        if not hasattr(self, "hero"):
+            return
+        mounted = self.mount is not None and self.mount.mounted
+        letter = (self.mount.mountpoint if mounted
+                  else (self.letter_var.get().strip().upper() or "T") + ":")
+        self.hero.itemconfig(self.hero_title, text=f"{letter}  TeleDrive")
+        self.hero.itemconfig(
+            self.hero_sub,
+            text=(f"Mounted — open {letter}\\ in File Explorer, "
+                  "copy files like a normal disk" if mounted else
+                  "Not mounted — click Mount Drive to add it to Explorer"))
+        self.side_mount_pill.config(
+            text=f"●  {letter} MOUNTED" if mounted else "○  NOT MOUNTED",
+            bg=ACCENT if mounted else CARD_HI,
+            fg=TEXT if mounted else MUTED)
+        configured = bool(getattr(self, "token_var", None)
+                          and self.token_var.get().strip()
+                          and self.chat_var.get().strip())
+        self.side_conn_pill.config(
+            text="●  CONNECTED" if configured else "○  NOT CONFIGURED",
+            bg=ACCENT if configured else CARD_HI,
+            fg=TEXT if configured else MUTED)
+        watching = bool(self.watch_thread
+                        and self.watch_thread.is_alive())
+        if hasattr(self, "stat_labels"):
+            self.stat_labels["watch"].config(
+                text="On 👁" if watching else "Off")
+
+    def _update_conn_status(self):
+        if not hasattr(self, "conn_dot"):
+            return
+        if self.token_var.get().strip() and self.chat_var.get().strip():
+            self.conn_dot.config(fg=GREEN)
+            self.conn_status.config(
+                text="Config present — saved next to the app")
+        else:
+            self.conn_dot.config(fg=RED)
+            self.conn_status.config(
+                text="Not configured — paste Bot Token + Chat ID, then Save")
+        self._sync_status()
+
+
+    def _toggle_show(self):
+        self.token_entry.config(show="" if self.show_var.get() else "•")
+
+    # ------------------------------------------------------------ helpers
+    def log(self, msg):
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+        # Mirror key events into Recent activity + transfer label.
+        if msg.startswith("✅"):
+            self.add_activity("✅", msg[2:].strip())
+            self.progress_label.config(text=msg, fg=GREEN)
+            self.progress.config(value=100)
+            self.refresh_list()
+        elif msg.startswith("❌"):
+            self.add_activity("❌", msg[2:].strip())
+            self.progress_label.config(text=msg, fg=RED)
+        elif msg.startswith("uploading "):
+            self.progress_label.config(text="⬆  " + msg, fg=TEXT)
+            self.progress.config(value=0)
+        elif "mounted as" in msg or msg.startswith("Unmounted"):
+            self.add_activity("💽", msg)
+            self._sync_status()
+
+    def friendly_error(self, title, what, why, next_step, code):
+        """Friendly error dialog text: what/why/next/code/log path.
+        Raw tracebacks stay in telegram_drive.log, never shown."""
+        return (f"{what}\n\nLikely cause: {why}\n\n"
+                f"What to do: {next_step}\n\n"
+                f"Error code: {code}\n"
+                f"Log file: {app_dir() / 'telegram_drive.log'}")
+
+    def get_credentials(self):
+        token = self.token_var.get().strip()
+        chat_id = self.chat_var.get().strip()
+        if not token or not chat_id:
+            messagebox.showerror(
+                "Bot Token / Chat ID missing",
+                self.friendly_error(
+                    "Bot Token / Chat ID missing",
+                    "TeleDrive cannot connect because the Bot Token "
+                    "or Chat ID is empty.",
+                    "First-time setup is not finished yet.",
+                    "Paste your Bot Token and Chat ID (Chat ID starts "
+                    "with -100), click Save Config, then try again. "
+                    "See USER_MANUAL.pdf, 'Create your bot'.",
+                    "TD-CFG-01"))
+            return None
+        if not re.fullmatch(r"-?\d+", chat_id):
+            messagebox.showerror(
+                "Chat ID looks wrong",
+                self.friendly_error(
+                    "Chat ID looks wrong",
+                    f"The Chat ID '{chat_id}' is not a number.",
+                    "Channel Chat IDs are numbers starting with -100, "
+                    "for example -1006084761326.",
+                    "Forward a message from your private channel to "
+                    "@userinfobot to get the correct ID, paste it "
+                    "with the minus sign, Save Config, retry.",
+                    "TD-CFG-02"))
+            return None
+        return token, chat_id
+
+    def friendly_mount_error(self, payload):
+        """Classify a mount failure into friendly what/why/next text."""
+        low = str(payload).lower()
+        if "winfsp" in low or "_cffi_backend" in low \
+                or "binding" in low:
+            return self.friendly_error(
+                "Could not mount drive",
+                "The drive could not be mounted because the WinFsp "
+                "driver part is missing or broken.",
+                "WinFsp is not installed, or the app was built "
+                "without its drive library.",
+                "Run TeleDrive Setup again (it installs WinFsp), "
+                "approve the Windows admin prompt, restart if asked, "
+                "then click Mount Drive again.",
+                "TD-MOUNT-01")
+        if "already" in low or "in use" in low or "exists" in low:
+            return self.friendly_error(
+                "Could not mount drive",
+                "That drive letter is already in use.",
+                "Another disk, USB drive or app is using the letter.",
+                "Pick a different drive letter in TeleDrive "
+                "(for example U:), then click Mount Drive again.",
+                "TD-MOUNT-02")
+        if "unauthorized" in low or "401" in low or "token" in low \
+                or "chat not found" in low or "400" in low:
+            return self.friendly_error(
+                "Could not mount drive",
+                "Telegram rejected the Bot Token or Chat ID.",
+                "The token may have been revoked, or the Chat ID is "
+                "wrong, or the bot is not admin of the channel.",
+                "Check the bot is admin of your private channel, "
+                "re-paste the current token and Chat ID (-100...), "
+                "Save Config, then Mount again. Never share the token.",
+                "TD-MOUNT-03")
+        if "network" in low or "timed out" in low or "timeout" in low \
+                or "connection" in low or "urlopen" in low:
+            return self.friendly_error(
+                "Could not mount drive",
+                "TeleDrive could not reach Telegram.",
+                "No internet connection, or a firewall/VPN blocked it.",
+                "Check your internet, then click Mount Drive again.",
+                "TD-MOUNT-04")
+        return self.friendly_error(
+            "Could not mount drive",
+            "The drive could not be mounted.",
+            "Windows or the WinFsp driver reported a problem "
+            "(exact details are in the log file).",
+            "Click Mount Drive again. If it keeps failing, restart "
+            "the PC, run TeleDrive Setup once more, and check the "
+            "log file below.",
+            "TD-MOUNT-05")
+
+    def set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for b in self.buttons:
+            b.config(state=state)
+        if not busy:
+            self.progress.config(value=0)
+
+    def run_worker(self, fn):
+        """Run fn() in a thread, capturing its print() output to the log."""
+        if self.busy:
+            self.log("Busy - wait for the current task to finish.")
+            return
+        self.set_busy(True)
+
+        def target():
+            writer = QueueWriter(self.q)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    fn()
+            except SystemExit as e:
+                self.q.put(("log", str(e)))
+            except Exception:  # keep GUI alive; traceback to log only
+                tdm.file_log(app_dir(), "WORKER ERROR:\n"
+                             + traceback.format_exc())
+                self.q.put(("log",
+                            "❌ Something went wrong. Check your "
+                            "internet, Bot Token and Chat ID, then "
+                            "try again. Details: telegram_drive.log "
+                            "(TD-APP-01)"))
+            finally:
+                writer.flush()
+                self.q.put(("done", None))
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def notify_user(self, title, message, allow_popup=True):
+        """Windows toast via tray icon if available; else queue a
+        GUI status/activity entry (+ popup if window visible).
+        Safe to call from worker/mount threads. Once per file."""
+        if self.tray is not None:
+            try:
+                self.tray.notify(message, title)
+                self.q.put(("activity", message))
+                return
+            except Exception:
+                pass
+        self.q.put(("notify", (title, message, allow_popup)))
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self.log(payload)
+                    m = PART_RE.search(payload)
+                    if m:
+                        part, total = int(m.group(1)), int(m.group(2))
+                        self.progress.config(
+                            value=int(part * 100 / max(total, 1)))
+                        self.progress_label.config(
+                            text=f"⬆  Uploading part {part}/{total}…",
+                            fg=TEXT)
+                elif kind == "done":
+                    self.set_busy(False)
+                    self.refresh_list()
+                    self._sync_status()
+                elif kind == "activity":
+                    icon = "❌" if "failed" in payload else "✅"
+                    self.add_activity(icon, payload)
+                    self.refresh_list()
+                elif kind == "notify":
+                    title, message, allow_popup = payload
+                    self.log(message)
+                    if allow_popup and self.winfo_viewable() \
+                            and self.state() == "normal":
+                        if "failed" in title:
+                            messagebox.showerror(title, message)
+                        else:
+                            messagebox.showinfo(title, message)
+                elif kind == "watch_done":
+                    self.watch_btn.config(text="👁  Watch: OFF")
+                    self._sync_status()
+                elif kind == "tray_open":
+                    self.show_window()
+                elif kind == "tray_toggle_mount":
+                    self.on_toggle_mount()
+                elif kind == "tray_exit":
+                    self.exit_app()
+                elif kind == "mounted":
+                    self.mount = payload
+                    self.mount_btn.config(state="normal",
+                                          text="■  Unmount Drive")
+                    self.mount_dot.config(fg=GREEN)
+                    self.mount_status.config(
+                        fg=TEXT,
+                        text=f"Mounted as {payload.mountpoint}\\ "
+                             f"({tdm.VOLUME_LABEL}) - open File Explorer")
+                    self.letter_box.config(state="disabled")
+                    self._sync_status()
+                    self.log(f"TeleDrive is now "
+                             f"{payload.mountpoint}\\ in File Explorer. "
+                             "Copy files in/out like a normal disk. "
+                             "Closing this window keeps it mounted "
+                             "in the system tray.")
+                elif kind == "mount_error":
+                    self.mount = None
+                    self.mount_btn.config(state="normal",
+                                          text="▶  Mount Drive")
+                    self.mount_dot.config(fg=MUTED)
+                    self.mount_status.config(text="Not mounted", fg=MUTED)
+                    self._sync_status()
+                    self.log(payload)
+                    messagebox.showerror(
+                        "Could not mount drive",
+                        self.friendly_mount_error(payload))
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_queue)
+
+    # ------------------------------------------------------------ actions
+    def _persist_config(self, token, chat_id):
+        save_config(token, chat_id, startup=self.startup_var.get(),
+                    letter=self.letter_var.get(),
+                    post_manifest=self.manifest_var.get())
+
+    def _on_manifest_toggle(self):
+        enabled = self.manifest_var.get()
+        # Apply live to a mounted drive too, no remount needed.
+        if self.mount is not None:
+            self.mount.store.post_manifest = enabled
+        cfg = load_config()
+        if cfg["token"] and cfg["chat_id"]:
+            self._persist_config(cfg["token"], cfg["chat_id"])
+        self.log("Recovery manifest messages: "
+                 + ("ON - a JSON text message will post per upload."
+                    if enabled else
+                    "OFF - uploads post only the file parts, "
+                    "no JSON text message."))
+
+    def _on_startup_toggle(self):
+        # Apply immediately too, so the checkbox alone does what it says.
+        self.log(apply_startup(self.startup_var.get()))
+        cfg = load_config()
+        if cfg["token"] and cfg["chat_id"]:
+            self._persist_config(cfg["token"], cfg["chat_id"])
+
+    def on_save_config(self):
+        creds = self.get_credentials()
+        if not creds:
+            return
+        self._persist_config(*creds)
+        self._update_conn_status()
+        self.log(f"Config saved to {config_path()}")
+        self.log(apply_startup(self.startup_var.get()))
+
+    def refresh_list(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        try:
+            files = td.load_index()["files"]
+        except SystemExit as e:
+            self.log(str(e))
+            return
+        for i, name in enumerate(sorted(files)):
+            e = files[name]
+            self.tree.insert("", "end", iid=name, text=name,
+                             tags=("even" if i % 2 else "odd",), values=(
+                td.human(e["size"]), len(e["chunks"]),
+                e.get("uploaded_at", "")))
+        if hasattr(self, "stat_labels"):
+            self.stat_labels["files"].config(text=str(len(files)))
+            self.stat_labels["size"].config(
+                text=td.human(sum(e["size"] for e in files.values())))
+        if files and not self.activity_items:
+            recent = sorted(files.values(),
+                            key=lambda e: e.get("uploaded_at", ""),
+                            reverse=True)[:5]
+            self.activity_items = [
+                (e.get("uploaded_at", "")[11:16] or "--:--", "🗂",
+                 f"{e['name']} ({td.human(e['size'])})")
+                for e in recent]
+            self._render_activity()
+
+    def _upload_paths(self, paths):
+        creds = self.get_credentials()
+        if not creds:
+            return
+        token, chat_id = creds
+        self._persist_config(token, chat_id)
+        post_manifest = self.manifest_var.get()
+        paths = [Path(p) for p in paths]
+
+        def work():
+            index = td.load_index()
+            started = time.monotonic()
+            done = skipped = failed = 0
+            total = 0
+            for p in paths:
+                try:
+                    if td.upload_file(
+                            token, chat_id, p, index,
+                            post_manifest=post_manifest,
+                            notify=lambda t, m: self.notify_user(
+                                t, m, allow_popup=False)):
+                        done += 1
+                        total += p.stat().st_size
+                    else:
+                        skipped += 1
+                except (SystemExit, Exception) as e:
+                    failed += 1
+                    print(f"upload error ({p.name}): {e}")
+            seconds = time.monotonic() - started
+            summary = (f"Upload finished: {done} file(s) "
+                       f"({td.human(total)}) in "
+                       f"{td.format_duration(seconds)}"
+                       + (f", {skipped} skipped" if skipped else "")
+                       + (f", {failed} failed — see log" if failed else ""))
+            print(("❌ " if failed and not done else "✅ ") + summary)
+            # Batch summary toast; single file already toasted above.
+            if len(paths) > 1 or failed:
+                self.notify_user(
+                    "TeleDrive — upload failed" if failed and not done
+                    else "TeleDrive — upload finished", summary)
+
+        self.run_worker(work)
+
+    def on_upload_file(self):
+        paths = filedialog.askopenfilenames(title="Choose file(s) to upload")
+        if paths:
+            self._upload_paths(list(paths))
+
+    def on_upload_folder(self):
+        folder = filedialog.askdirectory(title="Choose folder to upload")
+        if not folder:
+            return
+        files = sorted(p for p in Path(folder).rglob("*") if p.is_file())
+        if not files:
+            messagebox.showinfo("Empty folder", "No files found in that folder.")
+            return
+        self._upload_paths(files)
+
+    def on_download(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nothing selected",
+                                "Select a file in the list first.")
+            return
+        name = sel[0]
+        outdir = filedialog.askdirectory(title="Download to folder")
+        if not outdir:
+            return
+        creds = self.get_credentials()
+        if not creds:
+            return
+        token, _chat_id = creds
+
+        def work():
+            index = td.load_index()
+            entry = index["files"].get(name)
+            if not entry:
+                print(f"ERROR: '{name}' not in index. Refresh the list.")
+                return
+            out_path = Path(outdir) / entry["name"]
+            parts = sorted(entry["chunks"], key=lambda c: c["part"])
+            print(f"downloading {entry['name']} "
+                  f"({td.human(entry['size'])}, {len(parts)} part(s))")
+            with open(out_path, "wb") as out:
+                for c in parts:
+                    data = td.download_chunk(token, c["file_id"])
+                    if entry["size"] == 0:
+                        data = b""
+                    out.write(data)
+                    print(f"  part {c['part']}/{len(parts)} done")
+            digest = td.sha256_of(out_path)
+            if digest != entry["sha256"]:
+                print("ERROR: sha256 mismatch - file may be corrupted.")
+                return
+            print(f"verified sha256 OK -> {out_path}")
+
+        self.run_worker(work)
+
+    def _mount_watchdog(self):
+        """If the mount dies underneath us, say so in the GUI instead
+        of silently leaving a dead drive letter / vanished app."""
+        try:
+            if self.mount is not None and not self.mount.mounted:
+                letter = self.mount.mountpoint
+                self.mount = None
+                self.mount_btn.config(state="normal",
+                                      text="▶  Mount Drive")
+                self.mount_dot.config(fg=RED)
+                self.mount_status.config(
+                    text=f"{letter} mount stopped - see log", fg=RED)
+                self.letter_box.config(state="readonly")
+                msg = (f"Mount {letter} stopped unexpectedly. "
+                       f"Details in {tdm.log_file_path(app_dir())} - "
+                       "send that file for debugging, then click "
+                       "Mount Drive to retry.")
+                self.log(msg)
+                tdm.file_log(app_dir(), msg)
+        except Exception:
+            tdm.file_log(app_dir(), "watchdog error:\n"
+                         + traceback.format_exc())
+        self.after(5000, self._mount_watchdog)
+
+    def on_toggle_mount(self):
+        if self.mount is not None and self.mount.mounted:
+            letter = self.mount.mountpoint
+            try:
+                self.mount.stop()
+            except Exception as e:
+                self.log(f"Unmount error: {e}")
+            self.mount = None
+            self.mount_btn.config(text="▶  Mount Drive")
+            self.mount_dot.config(fg=MUTED)
+            self.mount_status.config(text="Not mounted", fg=MUTED)
+            self.letter_box.config(state="readonly")
+            self.log(f"Unmounted {letter}")
+            self._sync_status()
+            self.refresh_list()
+            return
+        creds = self.get_credentials()
+        if not creds:
+            return
+        token, chat_id = creds
+        self._persist_config(token, chat_id)
+        letter = self.letter_var.get().strip().upper() or "T"
+        self.mount_btn.config(state="disabled")
+        self.mount_dot.config(fg=ACCENT)
+        self.mount_status.config(text=f"Mounting {letter}: ...", fg=TEXT)
+
+        def work():
+            try:
+                mount = tdm.mount_drive(
+                    token, chat_id, letter=letter, base=app_dir(),
+                    log=lambda msg: self.q.put(("log", msg)),
+                    post_manifest=self.manifest_var.get(),
+                    notify=lambda t, m: self.notify_user(t, m))
+            except tdm.MountUnavailable as e:
+                self.q.put(("mount_error", str(e)))
+                return
+            except Exception as e:
+                self.q.put(("mount_error", f"Mount failed: {e}"))
+                return
+            self.q.put(("mounted", mount))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------- tray / lifecycle
+    def _start_tray(self):
+        """System tray icon (Windows). Graceful fallback: no tray."""
+        if sys.platform != "win32":
+            return
+        try:
+            import pystray
+        except ImportError:
+            self.log("pystray not installed - closing the window will "
+                     "minimize instead of going to the tray.")
+            return
+        image = make_tray_image()
+        if image is None:
+            self.log("Pillow not installed - no tray icon.")
+            return
+
+        def mount_label(item):
+            return ("Unmount Drive" if self.mount is not None
+                    and self.mount.mounted else "Mount Drive")
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Open TeleDrive",
+                             lambda icon, item: self.q.put(("tray_open", None)),
+                             default=True),
+            pystray.MenuItem(mount_label,
+                             lambda icon, item: self.q.put(
+                                 ("tray_toggle_mount", None))),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Exit (unmount)",
+                             lambda icon, item: self.q.put(("tray_exit", None))),
+        )
+        self.tray = pystray.Icon("TeleDrive", image,
+                                 "TeleDrive • by CKraft", menu)
+        threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+
+    def on_close_window(self):
+        """X button: hide to tray, mount stays alive."""
+        if self.tray is not None:
+            self.withdraw()
+            if not self._tray_notified:
+                self._tray_notified = True
+                try:
+                    self.tray.notify(
+                        "TeleDrive is still mounted. "
+                        "Right-click the tray icon to open or exit.",
+                        "TeleDrive • by CKraft")
+                except Exception:
+                    pass
+            self.log("Window closed to tray - drive stays mounted.")
+        else:
+            self.iconify()
+            self.log("Minimized - drive stays mounted. "
+                     "Use Unmount Drive to remove it.")
+
+    def exit_app(self):
+        """Tray Exit: truly unmount and quit."""
+        if self._exiting:
+            return
+        self._exiting = True
+        self.watch_stop.set()
+        if self.mount is not None and self.mount.mounted:
+            try:
+                self.mount.stop()
+            except Exception:
+                pass
+            self.mount = None
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+            self.tray = None
+        self.destroy()
+
+    def on_toggle_watch(self):
+        if self.watch_thread and self.watch_thread.is_alive():
+            self.watch_stop.set()
+            self.log("Stopping watch...")
+            return
+        creds = self.get_credentials()
+        if not creds:
+            return
+        folder = filedialog.askdirectory(title="Folder to watch")
+        if not folder:
+            return
+        token, chat_id = creds
+        self._persist_config(token, chat_id)
+        self.watch_stop.clear()
+        self.watch_btn.config(text="👁  Watching… (click to stop)")
+        self.after(200, self._sync_status)
+        self.watch_thread = threading.Thread(
+            target=self._watch_loop,
+            args=(token, chat_id, Path(folder),
+                  self.manifest_var.get()),
+            daemon=True)
+        self.watch_thread.start()
+
+    def _watch_loop(self, token, chat_id, folder, post_manifest=False):
+        writer = QueueWriter(self.q)
+        seen = {}
+        with contextlib.redirect_stdout(writer):
+            print(f"watching {folder} - new/changed files upload automatically")
+            index = td.load_index()
+            while not self.watch_stop.is_set():
+                for p in sorted(folder.rglob("*")):
+                    if self.watch_stop.is_set():
+                        break
+                    if not p.is_file() or p.name == td.INDEX_NAME:
+                        continue
+                    try:
+                        stat = p.stat()
+                        state = (stat.st_mtime, stat.st_size)
+                        if seen.get(str(p)) != state:
+                            time.sleep(2)  # let any copy finish
+                            if p.stat().st_size != stat.st_size:
+                                continue
+                            td.upload_file(
+                                token, chat_id, p, index,
+                                post_manifest=post_manifest,
+                                notify=lambda t, m: self.notify_user(t, m))
+                            seen[str(p)] = (p.stat().st_mtime,
+                                            p.stat().st_size)
+                    except (OSError, SystemExit) as e:
+                        print(f"watch error: {e}")
+                        # Don't retry (and re-notify) every 10 s;
+                        # retry when the file changes again.
+                        try:
+                            st = p.stat()
+                            seen[str(p)] = (st.st_mtime, st.st_size)
+                        except OSError:
+                            pass
+                self.watch_stop.wait(10)
+            print("watch stopped.")
+        writer.flush()
+        self.q.put(("watch_done", None))
+        self.q.put(("done", None))
+
+
+def main():
+    if not acquire_single_instance():
+        # Already running (probably in the tray) - don't double-mount.
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo(
+                "TeleDrive • by CKraft",
+                "TeleDrive is already running - check the system "
+                "tray (bottom-right, near the clock).")
+            root.destroy()
+        except tk.TclError:
+            pass
+        return
+    app = TelegramDriveApp()
+    app.protocol("WM_DELETE_WINDOW", app.on_close_window)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
