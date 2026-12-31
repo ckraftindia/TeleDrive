@@ -1,0 +1,30 @@
+name: Build TeleDrive Setup
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pyinstaller winfspy pystray Pillow
+      - name: Build TeleDrive-Setup.exe
+        shell: cmd
+        run: |
+          python -m PyInstaller --onefile --windowed --name TeleDrive-Setup --icon logo.ico --version-file version_info.txt --add-data "telegram_drive.py;payload" --add-data "telegram_drive_app.py;payload" --add-data "telegram_drive_mount.py;payload" --add-data "logo.png;payload" --add-data "logo.ico;payload" --add-data "logo.png;." --add-data "ckraft-mark.png;payload" --add-data "ckraft-wordmark.png;payload" --add-data "USER_MANUAL.md;payload" --add-data "version_info.txt;payload" --add-data "USER_MANUAL.pdf;payload" --add-data "UNINSTALL.bat;payload" --hidden-import cffi --hidden-import _cffi_backend --collect-all winfspy --collect-all cffi installer_gui.py
+      - name: Publish release with single installer file
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: TeleDrive v1.0.0 — by CKraft
+          body: |
+            TeleDrive by CKraft — your private Telegram channel as a Windows disk drive (T:).
+            Download TeleDrive-Setup.exe and run it. The wizard asks where to save system files, desktop shortcut, and run on start.
+          files: dist/TeleDrive-Setup.exe
