@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TeleDrive
+Comment=TeleDrive by CKraft - your Telegram channel as a disk (~/TeleDrive)
+Exec=TeleDrive
+Icon=teledrive
+Terminal=false
+Categories=Utility;Network;FileTools;
+Keywords=telegram;drive;cloud;storage;

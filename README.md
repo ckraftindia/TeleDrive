@@ -1,7 +1,7 @@
 # TeleDrive by CKraft — your own Telegram drive, no third-party app
 
 
-> **Version 1.0.1** — UI flicker fix (cached gradient/status, debounced resize), FHD/HiDPI refined interface, proper uninstaller (Start Menu + Windows Settings > Apps), and in-app updates. Note: v1.0.0 has no updater, so install v1.0.1 once manually from GitHub Releases; future updates arrive in-app (banner + **Update now**, or sidebar **Check for updates**).
+> **Version 1.1.0** — now on **Windows, macOS and Linux**. Windows mounts as T: (WinFsp); macOS/Linux mount as the `~/TeleDrive` folder (macFUSE / fuse3). Same channel, same files, per-OS in-app updates. (v1.0.1 added the flicker fix, FHD/HiDPI UI, uninstaller and updater; v1.0.0 users install once manually, then updates arrive in-app.)
 ![CKraft](ckraft-wordmark.png)
 
 Store files in your own private Telegram channel using **only the official
@@ -383,4 +383,63 @@ Use **Windows Settings > Apps > TeleDrive > Uninstall**, or Start Menu > **Unins
 
 ## Updates
 
-TeleDrive checks GitHub (ckraftindia/TeleDrive) for a newer release once a day, silently if offline. If one exists, a banner offers **Update now** — it downloads TeleDrive-Setup.exe and runs it; your config and file index are preserved. You can also click **Check for updates** in the sidebar any time.
+TeleDrive checks GitHub (ckraftindia/TeleDrive) for a newer release once a day, silently if offline. If one exists, a banner offers **Update now** — it downloads the installer for your OS (TeleDrive-Setup.exe / TeleDrive-macOS.dmg / TeleDrive-Linux.AppImage) and runs/opens it; your config and file index are preserved. You can also click **Check for updates** in the sidebar any time.
+
+## macOS and Linux (v1.1.0)
+
+Same TeleDrive, same private channel, same 19 MB chunks — the disk
+appears as a folder **`~/TeleDrive`** instead of a drive letter.
+
+### macOS
+
+1. Install **macFUSE** from <https://macfuse.github.io> and approve it
+   in **System Settings > Privacy & Security** (restart if asked).
+   Without macFUSE, TeleDrive cannot appear in Finder — the app says
+   so with these steps if it is missing.
+2. Download **`TeleDrive-macOS.dmg`** from
+   [GitHub Releases](https://github.com/ckraftindia/TeleDrive/releases),
+   open it, drag **TeleDrive.app** into **Applications**.
+3. First launch: **right-click TeleDrive.app > Open** (the app is
+   unsigned, so double-click may be blocked by Gatekeeper; right-click
+   > Open once is enough).
+4. Paste Bot Token + Chat ID, **Save Config**, **Mount Drive**.
+   Your disk is the **`~/TeleDrive`** folder in Finder.
+5. Config/index/cache: `~/Library/Application Support/TeleDrive`.
+   Start-on-login uses a LaunchAgent; closing the window hides to
+   the menu bar and the mount stays.
+6. Uninstall: `./uninstall.sh`, then drag TeleDrive.app to Trash.
+   It asks before deleting config/index/cache (default keep) and
+   never deletes files in Telegram.
+
+Build it yourself on a Mac: `./build_macos.sh` → `dist/TeleDrive-macOS.dmg`.
+
+### Linux
+
+1. Install FUSE: `sudo apt install fuse3` (Debian/Ubuntu),
+   `sudo dnf install fuse3` (Fedora), `sudo pacman -S fuse3` (Arch),
+   `sudo zypper install fuse3` (openSUSE). If missing, TeleDrive
+   shows the command for your distro.
+2. Download **`TeleDrive-Linux.AppImage`** from
+   [GitHub Releases](https://github.com/ckraftindia/TeleDrive/releases),
+   then `chmod +x TeleDrive-Linux.AppImage && ./TeleDrive-Linux.AppImage`.
+   Or run `./install_linux.sh` for an app-menu entry.
+3. Paste Bot Token + Chat ID, **Save Config**, **Mount Drive**.
+   Your disk is the **`~/TeleDrive`** folder in your file manager.
+4. Config/index/cache: `~/.config/teledrive`. Start-on-login uses
+   `~/.config/autostart/teledrive.desktop`; closing the window hides
+   to the tray where supported (otherwise it minimizes) and the
+   mount stays.
+5. Uninstall: `./uninstall.sh` — removes app/menu/autostart, asks
+   before deleting config/index/cache (default keep), never deletes
+   files in Telegram.
+
+Build it yourself on Linux: `./build_linux.sh` →
+`dist/TeleDrive-Linux.AppImage` (tar.gz fallback without appimagetool).
+
+### Updates on macOS/Linux
+
+In-app updates download the asset for your OS
+(`TeleDrive-macOS.dmg` / `TeleDrive-Linux.AppImage`). macOS: drag the
+new app into Applications. Linux: the new AppImage starts; replace
+your old AppImage file with it. Config/index are preserved either way.
+

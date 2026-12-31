@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-telegram_drive_mount.py - mount TeleDrive as a Windows drive letter.
+telegram_drive_mount.py - mount TeleDrive as a disk.
 
-Uses WinFsp (https://winfsp.dev) via the `winfspy` pip package so the
-drive appears in File Explorer, e.g. as T: ("TeleDrive").
+Windows: WinFsp (https://winfsp.dev) via `winfspy`, drive letter T:.
+Linux:   FUSE via `fusepy`, folder ~/TeleDrive (needs fusermount).
+macOS:   macFUSE via `fusepy`, folder ~/TeleDrive (needs macFUSE).
+The DriveStore core below is shared by all three.
 
 How it works
 ------------
@@ -26,23 +28,29 @@ or TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID environment variables.
 The token is never hardcoded and never leaves your machine except to
 api.telegram.org.
 
-Requirements (Windows only):
-  1. WinFsp runtime installed from https://winfsp.dev (a filesystem
-     driver - unavoidable for a real drive letter; it is NOT a storage
-     service, your files still go only to your Telegram channel).
-  2. Python 3.11 x64 for building (winfspy publishes wheels up to
-     CPython 3.11; newer Pythons would need to compile it against the
-     WinFsp SDK). The built .exe then needs no Python at all.
+Requirements:
+  Windows: WinFsp runtime (https://winfsp.dev) + winfspy (Python 3.11
+     x64 for building; the built .exe then needs no Python).
+  Linux:   fuse3 (fusermount3) or fuse (fusermount) + fusepy.
+  macOS:   macFUSE (https://macfuse.github.io) + fusepy; approve the
+     system extension in System Settings > Privacy & Security.
+  A filesystem driver is unavoidable for a real disk; it is NOT a
+  storage service, your files still go only to your Telegram channel.
 
-This module imports cleanly on Linux/macOS: the store logic is
-platform-independent and unit-testable; only mount_drive() needs
-Windows + WinFsp + winfspy, and it says so clearly if they are missing.
+Config/index/cache/log live next to the app on Windows; on Linux in
+~/.config/teledrive, on macOS in ~/Library/Application Support/TeleDrive
+(or next to the app if a config already exists there).
+This module imports cleanly everywhere; mount_drive() says clearly
+what is missing if the platform driver is not installed.
 """
+import errno
 import functools
 import hashlib
 import json
 import os
 import shutil
+import stat as statmod
+import subprocess
 import sys
 import threading
 import time
@@ -84,9 +92,32 @@ def app_dir():
     return Path(__file__).resolve().parent
 
 
+def data_dir():
+    """Where config/index/cache/log live.
+    Windows: next to the app (unchanged). Linux: ~/.config/teledrive
+    (XDG_CONFIG_HOME honoured). macOS: ~/Library/Application Support/
+    TeleDrive. A config already sitting next to the app wins on
+    Linux/macOS too, so portable installs keep working."""
+    if sys.platform == "win32":
+        return app_dir()
+    if (app_dir() / CONFIG_NAME).exists():
+        return app_dir()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "TeleDrive"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return (Path(xdg) if xdg else Path.home() / ".config") / "teledrive"
+
+
+def default_mountpoint():
+    """'T:' on Windows, '~/TeleDrive' folder on Linux/macOS."""
+    if sys.platform == "win32":
+        return "T:"
+    return str(Path.home() / "TeleDrive")
+
+
 def load_config(base=None):
     """Token/chat_id from telegram_drive_config.json, else environment."""
-    base = Path(base) if base else app_dir()
+    base = Path(base) if base else data_dir()
     token = chat_id = ""
     p = base / CONFIG_NAME
     if p.exists():
@@ -110,7 +141,7 @@ def load_post_manifest(base=None):
     """
     if td.manifest_enabled_from_env():
         return True
-    base = Path(base) if base else app_dir()
+    base = Path(base) if base else data_dir()
     p = base / CONFIG_NAME
     if p.exists():
         try:
@@ -154,7 +185,7 @@ _log_lock = threading.Lock()
 
 
 def log_file_path(base=None):
-    return (Path(base) if base else app_dir()) / LOG_NAME
+    return (Path(base) if base else data_dir()) / LOG_NAME
 
 
 def file_log(base, msg):
@@ -196,9 +227,10 @@ class DriveStore:
         # never per chunk. Set by the GUI (tray toast); None in CLI/tests.
         self.notify = notify
         self._fail_notified_at = {}  # key -> monotonic time (debounce)
-        self.base = Path(base) if base else app_dir()
+        self.base = Path(base) if base else data_dir()
         self.index_file = self.base / td.INDEX_NAME
         self.cache_dir = self.base / CACHE_DIR_NAME
+        self.base.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._gui_log = log
         self.log_file = log_file_path(self.base)
@@ -994,6 +1026,414 @@ def _make_operations_class(winfspy, SecurityDescriptor):
     return Operations
 
 
+# ------------------------------------------------------------------ FUSE
+# Linux (fuse3/fuse + fusepy) and macOS (macFUSE + fusepy). Same
+# DriveStore core as Windows; only the OS adapter differs. Mounts as
+# a folder, ~/TeleDrive by default - no drive letter.
+def _linux_fuse_install_hint():
+    """Install command for fusermount, matched to the distro."""
+    distro = ""
+    try:
+        for line in Path("/etc/os-release").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("ID=") or line.startswith("ID_LIKE="):
+                distro += " " + line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    d = distro.lower()
+    if any(x in d for x in ("debian", "ubuntu", "mint", "pop")):
+        cmd = "sudo apt install fuse3"
+    elif any(x in d for x in ("fedora", "rhel", "centos", "rocky", "alma")):
+        cmd = "sudo dnf install fuse3"
+    elif "arch" in d or "manjaro" in d:
+        cmd = "sudo pacman -S fuse3"
+    elif any(x in d for x in ("suse", "sles")):
+        cmd = "sudo zypper install fuse3"
+    elif "alpine" in d:
+        cmd = "sudo apk add fuse3"
+    else:
+        cmd = ("install fuse3 with your package manager "
+               "(apt/dnf/pacman/zypper: fuse3)")
+    return cmd
+
+
+def fuse_unavailable_reason():
+    """None if FUSE mounting looks possible here, else a friendly
+    explanation with the exact fix. Never raises."""
+    if sys.platform == "win32":
+        return None
+    try:
+        import fuse  # noqa: F401  (fusepy)
+    except ImportError:
+        return ("The 'fusepy' package is not available in this build.\n"
+                "Reinstall TeleDrive, or for a source run: "
+                "pip install fusepy")
+    if sys.platform == "darwin":
+        if not (Path("/Library/Filesystems/macfuse.fs").exists()
+                or Path("/usr/local/lib/libfuse.dylib").exists()
+                or shutil.which("mount_macfuse")):
+            return ("macFUSE is not installed. TeleDrive needs it to "
+                    "appear as a folder in Finder.\n"
+                    "1. Install macFUSE from https://macfuse.github.io\n"
+                    "2. Approve it in System Settings > Privacy & "
+                    "Security (restart if asked)\n"
+                    "3. Click Mount Drive again.")
+        return None
+    # Linux
+    if not (shutil.which("fusermount3") or shutil.which("fusermount")):
+        return ("FUSE is not installed (fusermount not found). "
+                "TeleDrive needs it to appear as a folder.\n"
+                f"Install it with:\n    {_linux_fuse_install_hint()}\n"
+                "then click Mount Drive again.")
+    return None
+
+
+def _load_fusepy():
+    reason = fuse_unavailable_reason()
+    if reason:
+        raise MountUnavailable(reason)
+    import fuse
+    return fuse
+
+
+def _make_fuse_operations_class(fuse):
+    """fusepy Operations adapter over DriveStore. Every op is guarded:
+    an exception escaping into libfuse can kill the mount, so errors
+    become errno values and tracebacks go to telegram_drive.log."""
+    FuseOSError = fuse.FuseOSError
+
+    def guarded(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            try:
+                return fn(self, *args, **kwargs)
+            except FuseOSError:
+                raise
+            except FileNotFoundError:
+                raise FuseOSError(errno.ENOENT)
+            except FileExistsError:
+                raise FuseOSError(errno.EEXIST)
+            except EOFError:
+                return b"" if fn.__name__ == "read" else 0
+            except OSError as e:
+                raise FuseOSError(e.errno or errno.EIO)
+            except BaseException:
+                file_log(self.store.base,
+                         f"FUSE op {fn.__name__} failed:\n"
+                         + traceback.format_exc())
+                raise FuseOSError(errno.EIO)
+        return wrapper
+
+    class FuseOperations(fuse.Operations):
+        def __init__(self, store):
+            self.store = store
+            self._handles = {}      # fh -> key
+            self._next_fh = 1
+            self._lock = threading.Lock()
+
+        # -- helpers ------------------------------------------------
+        def _key(self, path):
+            try:
+                key = normalize_path(path)
+            except ValueError:
+                raise FuseOSError(errno.EINVAL)
+            return self.store.canonical(key)
+
+        def _alloc(self, key):
+            with self._lock:
+                fh = self._next_fh
+                self._next_fh += 1
+                self._handles[fh] = key
+                return fh
+
+        def _handle_key(self, fh):
+            key = self._handles.get(fh)
+            if key is None:
+                raise FuseOSError(errno.EBADF)
+            return key
+
+        # -- metadata -----------------------------------------------
+        @guarded
+        def getattr(self, path, fh=None):
+            key = self._key(path)
+            store = self.store
+            with store.lock:
+                if not store.exists(key):
+                    raise FuseOSError(errno.ENOENT)
+                is_dir = store.is_dir(key) \
+                    and key not in store.index["files"] \
+                    and key not in store.pending
+                now = time.time()
+                entry = store.index["files"].get(key, {})
+                mtime = _entry_epoch(entry) if entry else now
+                if is_dir:
+                    return {"st_mode": statmod.S_IFDIR | 0o755,
+                            "st_nlink": 2, "st_size": 0,
+                            "st_uid": os.getuid(), "st_gid": os.getgid(),
+                            "st_atime": now, "st_mtime": mtime,
+                            "st_ctime": mtime}
+                size = store.file_size(key)
+                return {"st_mode": statmod.S_IFREG | 0o644,
+                        "st_nlink": 1, "st_size": size,
+                        "st_uid": os.getuid(), "st_gid": os.getgid(),
+                        "st_atime": mtime, "st_mtime": mtime,
+                        "st_ctime": mtime}
+
+        @guarded
+        def readdir(self, path, fh):
+            key = self._key(path)
+            with self.store.lock:
+                if not self.store.is_dir(key):
+                    raise FuseOSError(errno.ENOTDIR)
+                names = [name for name, _d, _s, _e
+                         in self.store.list_children(key)]
+            return [".", ".."] + names
+
+        @guarded
+        def statfs(self, path):
+            total_blocks = VOLUME_TOTAL // SECTOR
+            used = sum(e.get("size", 0) for e in
+                       self.store.index["files"].values())
+            free_blocks = max(0, total_blocks - used // SECTOR)
+            return {"f_bsize": SECTOR, "f_frsize": SECTOR,
+                    "f_blocks": total_blocks, "f_bfree": free_blocks,
+                    "f_bavail": free_blocks, "f_files": 1_000_000,
+                    "f_ffree": 999_000, "f_namemax": 255}
+
+        # -- file io --------------------------------------------------
+        @guarded
+        def open(self, path, flags):
+            key = self._key(path)
+            with self.store.lock:
+                if not self.store.exists(key):
+                    raise FuseOSError(errno.ENOENT)
+                if self.store.is_dir(key) \
+                        and key not in self.store.index["files"]:
+                    raise FuseOSError(errno.EISDIR)
+                if flags & os.O_TRUNC:
+                    self.store.begin_write(key, truncate=True)
+            return self._alloc(key)
+
+        @guarded
+        def create(self, path, mode, fi=None):
+            key = self._key(path)
+            with self.store.lock:
+                if self.store.exists(key) \
+                        and key not in self.store.index["files"] \
+                        and key not in self.store.pending:
+                    raise FuseOSError(errno.EISDIR)
+                self.store.begin_write(
+                    key, truncate=key in self.store.index["files"])
+                # A brand-new empty file must appear immediately.
+                self.store.pending[key]["dirty"] = True
+            return self._alloc(key)
+
+        @guarded
+        def read(self, path, length, offset, fh):
+            key = self._handle_key(fh) if fh else self._key(path)
+            return self.store.read_range(key, offset, length)
+
+        @guarded
+        def write(self, path, data, offset, fh):
+            key = self._handle_key(fh) if fh else self._key(path)
+            return self.store.write_range(key, data, offset)
+
+        @guarded
+        def truncate(self, path, length, fh=None):
+            key = self._handle_key(fh) if fh else self._key(path)
+            self.store.set_size(key, length)
+            return 0
+
+        @guarded
+        def flush(self, path, fh):
+            # Upload on flush (close/fsync from apps) like Windows
+            # flush; commit_write is a no-op when nothing changed.
+            key = self._handle_key(fh)
+            self.store.commit_write(key)
+            return 0
+
+        @guarded
+        def fsync(self, path, datasync, fh):
+            return self.flush(path, fh)
+
+        @guarded
+        def release(self, path, fh):
+            key = self._handles.pop(fh, None)
+            if key is not None:
+                # Last close commits + drops pending (upload-finished
+                # notification fires from commit_write, once per file).
+                still_open = key in self._handles.values()
+                if still_open:
+                    self.store.commit_write(key)
+                else:
+                    self.store.finish_write(key)
+            return 0
+
+        # -- mutate ---------------------------------------------------
+        @guarded
+        def unlink(self, path):
+            key = self._key(path)
+            if not self.store.delete(key):
+                raise FuseOSError(errno.ENOENT)
+            return 0
+
+        @guarded
+        def mkdir(self, path, mode):
+            key = self._key(path)
+            if self.store.exists(key):
+                raise FuseOSError(errno.EEXIST)
+            self.store.create_folder(key)
+            return 0
+
+        @guarded
+        def rmdir(self, path):
+            key = self._key(path)
+            if self.store.list_children(key):
+                raise FuseOSError(errno.ENOTEMPTY)
+            if not self.store.delete(key):
+                raise FuseOSError(errno.ENOENT)
+            return 0
+
+        @guarded
+        def rename(self, old, new):
+            self.store.rename(self._key(old), self._key(new),
+                              replace=True)
+            return 0
+
+        # -- accepted no-ops (metadata TeleDrive does not store) -----
+        @guarded
+        def chmod(self, path, mode):
+            return 0
+
+        @guarded
+        def chown(self, path, uid, gid):
+            return 0
+
+        @guarded
+        def utimens(self, path, times=None):
+            return 0
+
+        @guarded
+        def access(self, path, mode):
+            if not self.store.exists(self._key(path)):
+                raise FuseOSError(errno.ENOENT)
+            return 0
+
+    return FuseOperations
+
+
+class FuseMount:
+    """Linux/macOS handle: .start() / .stop(), .mountpoint folder.
+    fusepy runs in a daemon thread (foreground=False is not used;
+    FUSE() blocks, so it gets its own thread and stop() unmounts
+    via fusermount/umount, which makes FUSE() return)."""
+
+    def __init__(self, token, chat_id, mountpoint=None, base=None,
+                 log=None, post_manifest=False, notify=None):
+        self.mountpoint = str(
+            Path(mountpoint).expanduser() if mountpoint
+            else Path.home() / "TeleDrive")
+        self.letter = self.mountpoint  # GUI compat
+        self.store = DriveStore(token, chat_id, base=base, log=log,
+                                post_manifest=post_manifest,
+                                notify=notify)
+        self._thread = None
+        self._ops = None
+        self._mounted = False
+        self._error = None
+
+    @property
+    def mounted(self):
+        return self._mounted and self._thread is not None \
+            and self._thread.is_alive()
+
+    def start(self):
+        if self.mounted:
+            return self.mountpoint
+        fuse = _load_fusepy()
+        if not self.store.token or not self.store.chat_id:
+            raise MountUnavailable(
+                "Enter your Bot Token and Chat ID and Save Config first.")
+        mp = Path(self.mountpoint)
+        if mp.exists() and not mp.is_dir():
+            raise MountUnavailable(
+                f"{mp} exists and is not a folder. Move it away, "
+                "then click Mount Drive again.")
+        if mp.is_dir() and any(mp.iterdir()) \
+                and not os.path.ismount(mp):
+            raise MountUnavailable(
+                f"{mp} already contains files. TeleDrive mounts on "
+                "an empty folder - move those files elsewhere first.")
+        mp.mkdir(parents=True, exist_ok=True)
+        ops_cls = _make_fuse_operations_class(fuse)
+        self._ops = ops_cls(self.store)
+        file_log(self.store.base, f"mounting {mp} (FUSE)")
+
+        def run():
+            try:
+                kwargs = {"foreground": True, "nothreads": False,
+                          "fsname": "teledrive"}
+                if sys.platform == "darwin":
+                    kwargs["volname"] = VOLUME_LABEL
+                fuse.FUSE(self._ops, str(mp), **kwargs)
+            except BaseException as e:  # noqa: BLE001 - reported below
+                self._error = e
+                file_log(self.store.base,
+                         "FUSE mount ended:\n" + traceback.format_exc())
+            finally:
+                self._mounted = False
+
+        self._error = None
+        self._thread = threading.Thread(target=run, daemon=True,
+                                        name="teledrive-fuse")
+        self._thread.start()
+        # Wait briefly for the mount to appear (or fail fast).
+        for _ in range(50):
+            if os.path.ismount(mp):
+                break
+            if not self._thread.is_alive():
+                break
+            time.sleep(0.1)
+        if not os.path.ismount(mp):
+            err = self._error
+            self._thread = None
+            if sys.platform == "darwin":
+                hint = ("Check macFUSE is installed and approved in "
+                        "System Settings > Privacy & Security, then "
+                        "try again.")
+            else:
+                hint = (f"Check FUSE is installed "
+                        f"({_linux_fuse_install_hint()}), then try again.")
+            raise MountUnavailable(
+                f"Could not mount {mp}: {err or 'mount did not appear'}"
+                f"\n{hint}")
+        self._mounted = True
+        self.store.log(f"TeleDrive mounted at {mp} ({VOLUME_LABEL})")
+        return self.mountpoint
+
+    def stop(self):
+        if self._thread is None:
+            return
+        mp = self.mountpoint
+        cmds = ([["umount", mp]] if sys.platform == "darwin" else
+                [["fusermount3", "-u", mp], ["fusermount", "-u", mp],
+                 ["umount", mp]])
+        for cmd in cmds:
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                subprocess.run(cmd, timeout=15, capture_output=True)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if not os.path.ismount(mp):
+                break
+        self._thread.join(timeout=10)
+        self._thread = None
+        self._mounted = False
+        self.store.log(f"Unmounted {mp}")
+
+
+
 class DriveMount:
     """Handle for a mounted drive: .start() / .stop(), .letter."""
 
@@ -1081,10 +1521,22 @@ class DriveMount:
 
 
 def mount_drive(token, chat_id, letter="T", base=None, log=None,
-                post_manifest=False, notify=None):
-    """Create + start a DriveMount; returns the handle (call .stop())."""
-    mount = DriveMount(token, chat_id, letter=letter, base=base, log=log,
-                       post_manifest=post_manifest, notify=notify)
+                post_manifest=False, notify=None, mountpoint=None):
+    """Create + start a mount; returns the handle (call .stop()).
+    Windows: DriveMount on a drive letter. Linux/macOS: FuseMount
+    on ~/TeleDrive (or mountpoint if given; a path-like letter is
+    also accepted as the folder for convenience)."""
+    if sys.platform == "win32":
+        mount = DriveMount(token, chat_id, letter=letter, base=base,
+                           log=log, post_manifest=post_manifest,
+                           notify=notify)
+    else:
+        folder = mountpoint or (letter if letter and
+                                ("/" in str(letter) or "~" in str(letter))
+                                else None)
+        mount = FuseMount(token, chat_id, mountpoint=folder, base=base,
+                          log=log, post_manifest=post_manifest,
+                          notify=notify)
     mount.start()
     return mount
 
@@ -1092,9 +1544,13 @@ def mount_drive(token, chat_id, letter="T", base=None, log=None,
 def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(
-        description="Mount TeleDrive as a Windows drive letter.")
-    parser.add_argument("letter", nargs="?", default="T",
-                        help="drive letter (default T)")
+        description="Mount TeleDrive as a disk (T: on Windows, "
+                    "~/TeleDrive folder on Linux/macOS).")
+    parser.add_argument("letter", nargs="?",
+                        default="T" if sys.platform == "win32" else None,
+                        help="drive letter on Windows (default T), "
+                             "or mount folder on Linux/macOS "
+                             "(default ~/TeleDrive)")
     parser.add_argument("--manifest", action="store_true",
                         help="post a visible JSON recovery manifest "
                              "message per upload (default: off)")
@@ -1110,7 +1566,7 @@ def main(argv=None):
             post_manifest=args.manifest or load_post_manifest())
     except MountUnavailable as e:
         sys.exit(f"ERROR: {e}")
-    print(f"Mounted {mount.mountpoint}\\ - press Ctrl+C to unmount.")
+    print(f"Mounted {mount.mountpoint} - press Ctrl+C to unmount.")
     try:
         while True:
             time.sleep(1)

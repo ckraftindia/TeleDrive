@@ -171,7 +171,7 @@ echo  [OK] Desktop + Start Menu shortcuts created.
 REM Windows Settings ^> Apps entry (per-user)
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayName /t REG_SZ /d "TeleDrive" /f >nul
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v Publisher /t REG_SZ /d "CKraft" /f >nul
-reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayVersion /t REG_SZ /d "1.0.1" /f >nul
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayVersion /t REG_SZ /d "1.1.0" /f >nul
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v DisplayIcon /t REG_SZ /d "%INSTALLDIR%\logo.ico" /f >nul
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v InstallLocation /t REG_SZ /d "%INSTALLDIR%" /f >nul
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleDrive" /v UninstallString /t REG_SZ /d "\"%INSTALLDIR%\TeleDrive-Uninstall.exe\"" /f >nul

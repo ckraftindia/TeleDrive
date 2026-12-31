@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-telegram_drive_app.py - TeleDrive by CKraft, GUI (Windows .exe via PyInstaller).
+telegram_drive_app.py - TeleDrive by CKraft, GUI (Windows/macOS/Linux).
 
 Tkinter GUI. Reuses telegram_drive.py logic
 (official Telegram Bot API only, 19 MB chunks, SHA-256 verified downloads).
 
-Config is saved to telegram_drive_config.json NEXT TO the .exe (or next to
-this script when run as .py). The bot token is typed into the masked field
-in this window only - never paste it into chat.
+Config: telegram_drive_config.json next to the .exe on Windows,
+~/.config/teledrive on Linux, ~/Library/Application Support/TeleDrive
+on macOS. The bot token is typed into the masked field in this window
+only - never paste it into chat.
 
-Permanent mount: closing the window (X) minimizes to the system tray and
-the drive stays mounted. Tray menu -> Exit truly unmounts and quits.
-With "Start with Windows + auto-mount" on (default), the app launches at
-Windows login and mounts automatically if config is saved.
+Permanent mount: closing the window (X) hides to the system tray/menu
+bar and the drive stays mounted (T: on Windows, ~/TeleDrive folder on
+Linux/macOS). Tray menu -> Exit truly unmounts and quits. With
+"Start on login + auto-mount" on (default), the app launches at login
+and mounts automatically if config is saved.
 """
 import contextlib
 import json
@@ -47,7 +49,8 @@ ACCENT   = "#8220FF"   # CKraft purple (primary)
 ACCENT_H = "#9D4DFF"   # lighter purple (hover)
 GREEN    = "#31C453"   # success status dot only
 RED      = "#E5534B"   # error status dot only
-FONT     = "Segoe UI"
+FONT     = ("Segoe UI" if sys.platform == "win32" else
+            "Helvetica Neue" if sys.platform == "darwin" else "DejaVu Sans")
 
 
 def app_dir():
@@ -59,10 +62,19 @@ def app_dir():
 
 APP_NAME = "TeleDrive"
 APP_BYLINE = "by CKraft"
-APP_VERSION = "1.0.1"  # single source of truth for version
+APP_VERSION = "1.1.0"  # single source of truth for version
 UPDATE_API = ("https://api.github.com/repos/ckraftindia/TeleDrive"
               "/releases/latest")
-UPDATE_ASSET = "TeleDrive-Setup.exe"
+UPDATE_ASSETS = {"win32": "TeleDrive-Setup.exe",
+                 "darwin": "TeleDrive-macOS.dmg",
+                 "linux": "TeleDrive-Linux.AppImage"}
+UPDATE_ASSET = UPDATE_ASSETS.get(
+    sys.platform, UPDATE_ASSETS["linux"] if sys.platform.startswith("linux")
+    else "TeleDrive-Setup.exe")
+IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+OS_NAME = "Windows" if IS_WINDOWS else "macOS" if IS_MAC else "Linux"
+MOUNT_LABEL = "T:" if IS_WINDOWS else "~/TeleDrive"
 
 
 def _version_tuple(v):
@@ -91,6 +103,12 @@ def fetch_latest_release(timeout=8):
     for asset in data.get("assets", []):
         if asset.get("name") == UPDATE_ASSET:
             url = asset.get("browser_download_url")
+    if url is None:  # tolerate renamed assets for this OS
+        suffix = {"win32": ".exe", "darwin": ".dmg"}.get(
+            sys.platform, ".AppImage")
+        for asset in data.get("assets", []):
+            if str(asset.get("name", "")).endswith(suffix):
+                url = asset.get("browser_download_url")
     return version, url
 
 
@@ -164,14 +182,14 @@ def load_image_width(name, width):
 
 # Keep the file index next to the exe too (PyInstaller onefile extracts
 # __file__ to a temp folder, so telegram_drive's default would be lost).
-td.index_path = lambda: app_dir() / td.INDEX_NAME
+td.index_path = lambda: tdm.data_dir() / td.INDEX_NAME
 
 
 def _install_crash_logging():
     """Send unhandled exceptions to telegram_drive.log instead of
     vanishing (windowed .exe has no console to print to)."""
     def hook(exc_type, exc, tb):
-        tdm.file_log(app_dir(), "UNHANDLED:\n" + "".join(
+        tdm.file_log(tdm.data_dir(), "UNHANDLED:\n" + "".join(
             traceback.format_exception(exc_type, exc, tb)))
     sys.excepthook = hook
     if hasattr(threading, "excepthook"):
@@ -183,7 +201,8 @@ _install_crash_logging()
 
 
 def config_path():
-    return app_dir() / CONFIG_NAME
+    tdm.data_dir().mkdir(parents=True, exist_ok=True)
+    return tdm.data_dir() / CONFIG_NAME
 
 
 def load_config():
@@ -225,50 +244,101 @@ def save_config(token, chat_id, startup=None, letter=None,
     return cfg
 
 
-# ------------------------------------------------------- Windows startup
+# ------------------------------------------------------- start on login
+# Windows: HKCU Run key. Linux: ~/.config/autostart/teledrive.desktop.
+# macOS: ~/Library/LaunchAgents/com.ckraft.teledrive.plist.
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "TelegramDrive"
+MAC_LABEL = "com.ckraft.teledrive"
+
+
+def _launch_argv():
+    """Argv that relaunches this app (frozen exe/app, or python+script)."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        if IS_MAC and ".app/Contents/MacOS/" in str(exe):
+            return ["/usr/bin/open", "-a",
+                    str(exe).split(".app/Contents/MacOS/")[0] + ".app"]
+        return [str(exe)]
+    if IS_WINDOWS:
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        exe = pythonw if pythonw.exists() else Path(sys.executable)
+        return [str(exe), str(Path(__file__).resolve())]
+    return [sys.executable, str(Path(__file__).resolve())]
 
 
 def startup_command():
-    """Command Windows runs at login: the exe, or pythonw + this script."""
-    if getattr(sys, "frozen", False):
-        return f'"{Path(sys.executable).resolve()}"'
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    exe = pythonw if pythonw.exists() else Path(sys.executable)
-    return f'"{exe}" "{Path(__file__).resolve()}"'
+    """Quoted command line for Windows Run / .desktop Exec."""
+    return " ".join(f'"{a}"' for a in _launch_argv())
+
+
+def _linux_autostart_path():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "autostart" / "teledrive.desktop"
+
+
+def _mac_launchagent_path():
+    return (Path.home() / "Library" / "LaunchAgents"
+            / f"{MAC_LABEL}.plist")
 
 
 def apply_startup(enabled):
-    """Add/remove the HKCU Run entry. Returns a status string.
-    No-op (with explanation) off Windows."""
-    if sys.platform != "win32":
-        return "Start-with-Windows is Windows-only; skipped here."
+    """Add/remove start-on-login for this OS. Returns a status string."""
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                            winreg.KEY_SET_VALUE) as key:
-            if enabled:
-                winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ,
-                                  startup_command())
-                return "Will start with Windows and auto-mount at login."
-            try:
-                winreg.DeleteValue(key, RUN_NAME)
-            except FileNotFoundError:
-                pass
-            return "Removed from Windows startup."
+        if IS_WINDOWS:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ,
+                                      startup_command())
+                    return "Will start with Windows and auto-mount at login."
+                try:
+                    winreg.DeleteValue(key, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+                return "Removed from Windows startup."
+        if IS_MAC:
+            path = _mac_launchagent_path()
+            if not enabled:
+                path.unlink(missing_ok=True)
+                return "Removed from macOS login items."
+            import plistlib
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "wb") as f:
+                plistlib.dump(
+                    {"Label": MAC_LABEL,
+                     "ProgramArguments": _launch_argv(),
+                     "RunAtLoad": True}, f)
+            return "Will start at macOS login and auto-mount ~/TeleDrive."
+        path = _linux_autostart_path()  # Linux
+        if not enabled:
+            path.unlink(missing_ok=True)
+            return "Removed from Linux autostart."
+        path.parent.mkdir(parents=True, exist_ok=True)
+        icon = resource_path("logo.png")
+        path.write_text(
+            "[Desktop Entry]\nType=Application\nName=TeleDrive\n"
+            "Comment=TeleDrive by CKraft - Telegram channel as a disk\n"
+            f"Exec={startup_command()}\n"
+            f"Icon={icon}\nTerminal=false\n"
+            "X-GNOME-Autostart-enabled=true\n", encoding="utf-8")
+        return "Will start at Linux login and auto-mount ~/TeleDrive."
     except OSError as e:
-        return f"Could not update Windows startup: {e}"
+        return f"Could not update start-on-login: {e}"
 
 
 def startup_enabled():
-    if sys.platform != "win32":
-        return None
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            winreg.QueryValueEx(key, RUN_NAME)
-        return True
+        if IS_WINDOWS:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+                winreg.QueryValueEx(key, RUN_NAME)
+            return True
+        if IS_MAC:
+            return _mac_launchagent_path().exists()
+        return _linux_autostart_path().exists()
     except OSError:
         return False
 
@@ -291,7 +361,8 @@ def acquire_single_instance():
             return True
     try:
         import fcntl
-        _mutex_handle = open(app_dir() / ".telegram_drive.lock", "w")
+        tdm.data_dir().mkdir(parents=True, exist_ok=True)
+        _mutex_handle = open(tdm.data_dir() / ".telegram_drive.lock", "w")
         fcntl.flock(_mutex_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except (OSError, ImportError):
@@ -406,7 +477,7 @@ class TelegramDriveApp(tk.Tk):
             except tk.TclError:
                 pass
         self.refresh_list()
-        self.log(f"Debug log: {tdm.log_file_path(app_dir())} "
+        self.log(f"Debug log: {tdm.log_file_path(tdm.data_dir())} "
                  "(send this file if the drive crashes)")
         self.after(500, self._poll_queue)
         self.after(5000, self._mount_watchdog)
@@ -419,8 +490,8 @@ class TelegramDriveApp(tk.Tk):
         # Silent update check at most once a day (offline = no-op).
         if time.time() - float(cfg.get("last_update_check", 0)) > 86400:
             self.after(3000, lambda: self.check_for_updates())
-        # Auto-mount on start (Windows login launch) if config saved.
-        if (sys.platform == "win32" and cfg["token"] and cfg["chat_id"]
+        # Auto-mount on start (login launch) if config saved.
+        if (cfg["token"] and cfg["chat_id"]
                 and cfg.get("startup", True)
                 and not os.environ.get("TELEGRAM_DRIVE_NO_AUTOMOUNT")):
             self.log("Auto-mounting drive...")
@@ -585,7 +656,7 @@ class TelegramDriveApp(tk.Tk):
                  font=(FONT, 22, "bold")).pack()
         tk.Label(side, text="by CKraft", bg="#050508", fg="#9D4DFF",
                  font=(FONT, 9, "bold")).pack(pady=(1, 4))
-        tk.Label(side, text="Your Telegram channel\nas a Windows disk",
+        tk.Label(side, text=f"Your Telegram channel\nas a {OS_NAME} disk",
                  bg="#050508", fg=MUTED, font=(FONT, 9),
                  justify="center").pack(pady=(0, 16))
         self.side_mount_pill = self._pill(side, "○  NOT MOUNTED")
@@ -642,10 +713,13 @@ class TelegramDriveApp(tk.Tk):
         self.hero_title = hero.create_text(
             104, 36, anchor="w", fill="white",
             font=(FONT, 24, "bold"),
-            text=f"{cfg.get('letter', 'T')}:  TeleDrive")
+            text=(f"{cfg.get('letter', 'T')}:  TeleDrive" if IS_WINDOWS
+                  else "TeleDrive"))
         self.hero_sub = hero.create_text(
             106, 68, anchor="w", fill="#FFFFFF", font=(FONT, 10),
-            text="Not mounted — click Mount Drive to add it to Explorer")
+            text=("Not mounted — click Mount Drive to add it to Explorer"
+                  if IS_WINDOWS else
+                  "Not mounted — click Mount Drive to add ~/TeleDrive"))
         hero.create_text(106, 92, anchor="w", fill="#FFFFFF",
                          font=(FONT, 8, "bold"),
                          text="BY CKRAFT")
@@ -664,6 +738,13 @@ class TelegramDriveApp(tk.Tk):
         self._hero_letter_lbl = hero.create_text(
             648, 84, anchor="e", fill="#FFFFFF", font=(FONT, 9),
             text="Drive letter")
+        if not IS_WINDOWS:
+            hero.delete(self._hero_letter_win)
+            hero.delete(self._hero_letter_lbl)
+            self._hero_letter_win = self._hero_letter_lbl = None
+            hero.create_text(700, 84, anchor="e", fill="#FFFFFF",
+                             font=(FONT, 9), text="~/TeleDrive",
+                             tags="mountpath")
         hero.bind("<Configure>", self._hero_resize)
         # hidden compat widgets (status text/dot used by mount code)
         self.mount_dot = tk.Label(main, text="●", bg=BG, fg=MUTED)
@@ -759,7 +840,7 @@ class TelegramDriveApp(tk.Tk):
         opts.master.pack(fill="x")
         self.startup_var = tk.BooleanVar(value=cfg.get("startup", True))
         ttk.Checkbutton(
-            opts, text="Start with Windows + auto-mount (close = tray)",
+            opts, text=f"Start with {OS_NAME} + auto-mount (close = tray)",
             variable=self.startup_var, style="Dark.TCheckbutton",
             command=self._on_startup_toggle).pack(anchor="w", pady=2)
         self.manifest_var = tk.BooleanVar(
@@ -877,8 +958,12 @@ class TelegramDriveApp(tk.Tk):
             return
         self._gradient(self.hero, w, h, ACCENT, BLACK)
         self.hero.coords(self._hero_btn_win, w - 24, 40)
-        self.hero.coords(self._hero_letter_win, w - 24, 88)
-        self.hero.coords(self._hero_letter_lbl, w - 80, 88)
+        if self._hero_letter_win is not None:
+            self.hero.coords(self._hero_letter_win, w - 24, 88)
+            self.hero.coords(self._hero_letter_lbl, w - 80, 88)
+        else:
+            for item in self.hero.find_withtag("mountpath"):
+                self.hero.coords(item, w - 24, 88)
 
     def _toggle_log(self):
         if self._log_visible:
@@ -967,7 +1052,8 @@ class TelegramDriveApp(tk.Tk):
             return
         mounted = self.mount is not None and self.mount.mounted
         letter = (self.mount.mountpoint if mounted
-                  else (self.letter_var.get().strip().upper() or "T") + ":")
+                  else (self.letter_var.get().strip().upper() or "T") + ":"
+                  if IS_WINDOWS else "~/TeleDrive")
         configured0 = bool(getattr(self, "token_var", None)
                            and self.token_var.get().strip()
                            and self.chat_var.get().strip())
@@ -977,14 +1063,22 @@ class TelegramDriveApp(tk.Tk):
         if sig == self._sync_cache:
             return
         self._sync_cache = sig
-        self.hero.itemconfig(self.hero_title, text=f"{letter}  TeleDrive")
         self.hero.itemconfig(
-            self.hero_sub,
-            text=(f"Mounted — open {letter}\\ in File Explorer, "
-                  "copy files like a normal disk" if mounted else
-                  "Not mounted — click Mount Drive to add it to Explorer"))
+            self.hero_title,
+            text=f"{letter}  TeleDrive" if IS_WINDOWS else "TeleDrive")
+        if IS_WINDOWS:
+            sub = (f"Mounted — open {letter}\\ in File Explorer, "
+                   "copy files like a normal disk" if mounted else
+                   "Not mounted — click Mount Drive to add it to Explorer")
+        else:
+            where = "Finder" if IS_MAC else "your file manager"
+            sub = (f"Mounted at {letter} — open it in {where}, "
+                   "copy files like a normal disk" if mounted else
+                   "Not mounted — click Mount Drive to add ~/TeleDrive")
+        self.hero.itemconfig(self.hero_sub, text=sub)
         self._set(self.side_mount_pill,
-                  text=f"●  {letter} MOUNTED" if mounted else "○  NOT MOUNTED",
+                  text=(f"●  {letter} MOUNTED" if IS_WINDOWS else "●  MOUNTED")
+                  if mounted else "○  NOT MOUNTED",
                   bg=ACCENT if mounted else CARD_HI,
                   fg=TEXT if mounted else MUTED)
         configured = bool(getattr(self, "token_var", None)
@@ -1009,7 +1103,8 @@ class TelegramDriveApp(tk.Tk):
             self._conn_cache = ok
             self._set(self.conn_dot, fg=GREEN if ok else RED)
             self._set(self.conn_status, text=(
-                "Config present — saved next to the app" if ok else
+                ("Config present — saved next to the app" if IS_WINDOWS else
+                 f"Config present — saved in {tdm.data_dir()}") if ok else
                 "Not configured — paste Bot Token + Chat ID, then Save"))
         self._sync_status()
 
@@ -1047,7 +1142,7 @@ class TelegramDriveApp(tk.Tk):
         return (f"{what}\n\nLikely cause: {why}\n\n"
                 f"What to do: {next_step}\n\n"
                 f"Error code: {code}\n"
-                f"Log file: {app_dir() / 'telegram_drive.log'}")
+                f"Log file: {tdm.log_file_path(tdm.data_dir())}")
 
     def get_credentials(self):
         token = self.token_var.get().strip()
@@ -1083,6 +1178,18 @@ class TelegramDriveApp(tk.Tk):
     def friendly_mount_error(self, payload):
         """Classify a mount failure into friendly what/why/next text."""
         low = str(payload).lower()
+        if "macfuse" in low or "fusermount" in low or "fusepy" in low \
+                or "fuse is not installed" in low:
+            # Payload already carries the exact install fix.
+            return self.friendly_error(
+                "Could not mount drive",
+                str(payload),
+                f"{OS_NAME} needs a FUSE driver for TeleDrive to "
+                "appear as a folder.",
+                "Install it as shown above, then click Mount Drive "
+                "again. Your files still go only to your Telegram "
+                "channel.",
+                "TD-MOUNT-06")
         if "winfsp" in low or "_cffi_backend" in low \
                 or "binding" in low:
             return self.friendly_error(
@@ -1098,10 +1205,18 @@ class TelegramDriveApp(tk.Tk):
         if "already" in low or "in use" in low or "exists" in low:
             return self.friendly_error(
                 "Could not mount drive",
-                "That drive letter is already in use.",
-                "Another disk, USB drive or app is using the letter.",
+                "That drive letter is already in use."
+                if IS_WINDOWS else
+                "The ~/TeleDrive folder cannot be used for mounting.",
+                "Another disk, USB drive or app is using the letter."
+                if IS_WINDOWS else
+                "It may already contain files, or another mount is "
+                "using it.",
                 "Pick a different drive letter in TeleDrive "
-                "(for example U:), then click Mount Drive again.",
+                "(for example U:), then click Mount Drive again."
+                if IS_WINDOWS else
+                "Move any files out of ~/TeleDrive, unmount any "
+                "stale mount, then click Mount Drive again.",
                 "TD-MOUNT-02")
         if "unauthorized" in low or "401" in low or "token" in low \
                 or "chat not found" in low or "400" in low:
@@ -1125,11 +1240,11 @@ class TelegramDriveApp(tk.Tk):
         return self.friendly_error(
             "Could not mount drive",
             "The drive could not be mounted.",
-            "Windows or the WinFsp driver reported a problem "
+            f"{OS_NAME} or the filesystem driver reported a problem "
             "(exact details are in the log file).",
             "Click Mount Drive again. If it keeps failing, restart "
-            "the PC, run TeleDrive Setup once more, and check the "
-            "log file below.",
+            "the computer, reinstall TeleDrive once more, and check "
+            "the log file below.",
             "TD-MOUNT-05")
 
     def _set_progress(self, value):
@@ -1163,7 +1278,7 @@ class TelegramDriveApp(tk.Tk):
             except SystemExit as e:
                 self.q.put(("log", str(e)))
             except Exception:  # keep GUI alive; traceback to log only
-                tdm.file_log(app_dir(), "WORKER ERROR:\n"
+                tdm.file_log(tdm.data_dir(), "WORKER ERROR:\n"
                              + traceback.format_exc())
                 self.q.put(("log",
                             "❌ Something went wrong. Check your "
@@ -1250,7 +1365,7 @@ class TelegramDriveApp(tk.Tk):
                             "temporarily unavailable.",
                             "Check your internet and try again later. "
                             "You can also download the latest "
-                            "TeleDrive-Setup.exe from "
+                            f"{UPDATE_ASSET} from "
                             "github.com/ckraftindia/TeleDrive/releases",
                             "TD-UPDATE-01"))
                 elif kind == "update_progress":
@@ -1279,14 +1394,16 @@ class TelegramDriveApp(tk.Tk):
                     self.mount_btn.config(state="normal",
                                           text="■  Unmount Drive")
                     self.mount_dot.config(fg=GREEN)
+                    where = ("File Explorer" if IS_WINDOWS else
+                             "Finder" if IS_MAC else "your file manager")
                     self.mount_status.config(
                         fg=TEXT,
-                        text=f"Mounted as {payload.mountpoint}\\ "
-                             f"({tdm.VOLUME_LABEL}) - open File Explorer")
+                        text=f"Mounted at {payload.mountpoint} "
+                             f"({tdm.VOLUME_LABEL}) - open {where}")
                     self.letter_box.config(state="disabled")
                     self._sync_status()
                     self.log(f"TeleDrive is now "
-                             f"{payload.mountpoint}\\ in File Explorer. "
+                             f"{payload.mountpoint} in {where}. "
                              "Copy files in/out like a normal disk. "
                              "Closing this window keeps it mounted "
                              "in the system tray.")
@@ -1388,23 +1505,24 @@ class TelegramDriveApp(tk.Tk):
                     raise OSError("download incomplete")
                 self.q.put(("update_downloaded", str(dest)))
             except Exception:
-                tdm.file_log(app_dir(), "UPDATE DOWNLOAD:\n"
+                tdm.file_log(tdm.data_dir(), "UPDATE DOWNLOAD:\n"
                              + traceback.format_exc())
                 self.q.put(("log",
                             "❌ Update download failed. Check your "
                             "internet and click Update now again, or "
-                            "download TeleDrive-Setup.exe from "
+                            f"download {UPDATE_ASSET} from "
                             "github.com/ckraftindia/TeleDrive/releases "
                             "(TD-UPDATE-02)"))
                 self.q.put(("update_reset", None))
         threading.Thread(target=work, daemon=True).start()
 
     def _launch_setup(self, setup_path):
-        """Run downloaded Setup. It preserves config/index and stops
-        the running app; unmount cleanly first when possible."""
-        self.log("Update downloaded. Starting TeleDrive Setup...")
+        """Run/open the downloaded update for this OS. Config/index
+        are preserved (Windows Setup, macOS .app replace, Linux
+        AppImage swap all keep the data folder). Unmount first."""
+        self.log("Update downloaded. Starting TeleDrive update...")
         self._set(self.progress_label,
-                  text="⬇  Update downloaded — Setup is starting…",
+                  text="⬇  Update downloaded — installer is starting…",
                   fg=GREEN)
         try:
             if self.mount is not None and self.mount.mounted:
@@ -1414,23 +1532,50 @@ class TelegramDriveApp(tk.Tk):
             pass  # installer also stops the app before updating
         try:
             import subprocess
-            subprocess.Popen([setup_path], close_fds=True)
+            if IS_WINDOWS:
+                subprocess.Popen([setup_path], close_fds=True)
+            elif IS_MAC:
+                # Opens the .dmg; user drags TeleDrive.app to
+                # Applications (right-click > Open first time,
+                # unsigned). Config in Application Support is kept.
+                subprocess.Popen(["open", setup_path], close_fds=True)
+                messagebox.showinfo(
+                    "TeleDrive update",
+                    "The update disk image is opening. Drag "
+                    "TeleDrive.app into Applications to replace the "
+                    "old version, then reopen TeleDrive.\n\n"
+                    "First launch of the new version: right-click "
+                    "TeleDrive.app > Open (unsigned app). Your "
+                    "config and files are kept.")
+            else:  # Linux AppImage: make executable and run it;
+                # it is the new TeleDrive. Replace the old AppImage
+                # file with this download to keep the update.
+                os.chmod(setup_path, 0o755)
+                subprocess.Popen([setup_path], close_fds=True)
+                messagebox.showinfo(
+                    "TeleDrive update",
+                    "The new TeleDrive is starting. To keep it, "
+                    f"replace your old AppImage with {setup_path}. "
+                    "Your config in ~/.config/teledrive is kept.")
         except OSError:
+            hint = ("Run it manually (More info > Run anyway if "
+                    "SmartScreen asks)" if IS_WINDOWS else
+                    "Open it manually from your Downloads/temp folder"
+                    if IS_MAC else
+                    f"Run: chmod +x {setup_path} && {setup_path}")
             messagebox.showerror(
-                "Could not start Setup",
+                "Could not start update",
                 self.friendly_error(
-                    "Could not start Setup",
-                    "The update downloaded but Setup would not start.",
-                    "Antivirus may have blocked it, or the download "
-                    "was incomplete.",
-                    f"Run {setup_path} manually (More info > "
-                    "Run anyway if SmartScreen asks), or download "
-                    "TeleDrive-Setup.exe from "
+                    "Could not start update",
+                    "The update downloaded but would not start.",
+                    "Antivirus/security settings may have blocked it, "
+                    "or the download was incomplete.",
+                    f"{hint}, or download {UPDATE_ASSET} from "
                     "github.com/ckraftindia/TeleDrive/releases",
                     "TD-UPDATE-03"))
             self.update_btn.config(state="normal", text="Update now")
             return
-        # Setup will stop/replace this app; exit so files unlock.
+        # Installer/new version replaces this app; exit to unlock.
         self.after(800, self.exit_app)
 
     def on_save_config(self):
@@ -1596,13 +1741,13 @@ class TelegramDriveApp(tk.Tk):
                     text=f"{letter} mount stopped - see log", fg=RED)
                 self.letter_box.config(state="readonly")
                 msg = (f"Mount {letter} stopped unexpectedly. "
-                       f"Details in {tdm.log_file_path(app_dir())} - "
+                       f"Details in {tdm.log_file_path(tdm.data_dir())} - "
                        "send that file for debugging, then click "
                        "Mount Drive to retry.")
                 self.log(msg)
-                tdm.file_log(app_dir(), msg)
+                tdm.file_log(tdm.data_dir(), msg)
         except Exception:
-            tdm.file_log(app_dir(), "watchdog error:\n"
+            tdm.file_log(tdm.data_dir(), "watchdog error:\n"
                          + traceback.format_exc())
         self.after(5000, self._mount_watchdog)
 
@@ -1630,12 +1775,14 @@ class TelegramDriveApp(tk.Tk):
         letter = self.letter_var.get().strip().upper() or "T"
         self.mount_btn.config(state="disabled")
         self.mount_dot.config(fg=ACCENT)
-        self.mount_status.config(text=f"Mounting {letter}: ...", fg=TEXT)
+        self.mount_status.config(
+            text=f"Mounting {letter + ':' if IS_WINDOWS else '~/TeleDrive'}"
+                 " ...", fg=TEXT)
 
         def work():
             try:
                 mount = tdm.mount_drive(
-                    token, chat_id, letter=letter, base=app_dir(),
+                    token, chat_id, letter=letter, base=tdm.data_dir(),
                     log=lambda msg: self.q.put(("log", msg)),
                     post_manifest=self.manifest_var.get(),
                     notify=lambda t, m: self.notify_user(t, m))
@@ -1651,9 +1798,8 @@ class TelegramDriveApp(tk.Tk):
 
     # ------------------------------------------------- tray / lifecycle
     def _start_tray(self):
-        """System tray icon (Windows). Graceful fallback: no tray."""
-        if sys.platform != "win32":
-            return
+        """System tray / menu-bar icon. Graceful fallback: no tray
+        (common on Linux without an AppIndicator; window minimizes)."""
         try:
             import pystray
         except ImportError:
@@ -1802,7 +1948,7 @@ def main():
             messagebox.showinfo(
                 "TeleDrive • by CKraft",
                 "TeleDrive is already running - check the system "
-                "tray (bottom-right, near the clock).")
+                "tray / menu bar.")
             root.destroy()
         except tk.TclError:
             pass

@@ -2,14 +2,18 @@
 """
 uninstaller_gui.py - TeleDrive by CKraft uninstaller.
 
-Built by the installer into TeleDrive-Uninstall.exe inside the install
-folder (UNINSTALL.bat remains as fallback). Also reachable from
-Start Menu > "Uninstall TeleDrive" and Windows Settings > Apps.
+Windows: built by the installer into TeleDrive-Uninstall.exe inside
+the install folder (UNINSTALL.bat fallback); also Start Menu >
+"Uninstall TeleDrive" and Windows Settings > Apps.
+Linux: removes autostart .desktop + app files; data in
+~/.config/teledrive. macOS: removes LaunchAgent; data in
+~/Library/Application Support/TeleDrive (drag TeleDrive.app to
+Trash to remove the app itself).
 
-Removes: app, shortcuts, run-on-start entry, Settings>Apps entry.
-Asks whether to keep config/index/cache (default: keep, so a later
-reinstall restores the setup). NEVER deletes files in Telegram.
-Python and WinFsp are left installed (other apps may use them).
+Removes: app, shortcuts, run-on-start entry. Asks whether to keep
+config/index/cache (default: keep, so a later reinstall restores
+the setup). NEVER deletes files in Telegram. Python and the
+filesystem driver (WinFsp/macFUSE/fuse3) are left installed.
 """
 import os
 import shutil
@@ -23,7 +27,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 APP_NAME = "TeleDrive"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 EXE_NAME = "TelegramDrive.exe"
 UNINSTALL_EXE = "TeleDrive-Uninstall.exe"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -32,7 +36,9 @@ UNINSTALL_KEY = (r"Software\Microsoft\Windows\CurrentVersion"
                  r"\Uninstall\TeleDrive")
 # Program files removed always. Data files are kept unless the user
 # unticks "Keep my TeleDrive data".
-PROGRAM_FILES = [EXE_NAME, UNINSTALL_EXE, "UNINSTALL.bat", "logo.ico",
+PROGRAM_FILES = [EXE_NAME, UNINSTALL_EXE, "UNINSTALL.bat",
+                 "TeleDrive", "TeleDrive-Linux.AppImage",
+                 "uninstall.sh", "logo.ico",
                  "logo.png", "ckraft-mark.png", "ckraft-wordmark.png",
                  "USER_MANUAL.pdf", "USER_MANUAL.md",
                  "TeleDrive-Setup-Guide.pdf", "version_info.txt"]
@@ -43,7 +49,9 @@ DATA_DIRS = ["telegram_drive_cache"]
 BG, CARD, BORDER = "#050508", "#0A0A0F", "#262633"
 TEXT, MUTED, ACCENT, ACCENT_H = "#FFFFFF", "#A7A7B8", "#8220FF", "#9D4DFF"
 RED, GREEN = "#E5534B", "#31C453"
-FONT = "Segoe UI"
+FONT = ("Segoe UI" if sys.platform == "win32" else
+        "Helvetica Neue" if sys.platform == "darwin" else "DejaVu Sans")
+IS_MAC = sys.platform == "darwin"
 
 
 def enable_dpi_awareness():
@@ -84,6 +92,14 @@ def registry_install_dir():
         return None
 
 
+def posix_data_dir():
+    if IS_MAC:
+        return (Path.home() / "Library" / "Application Support"
+                / "TeleDrive")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return (Path(xdg) if xdg else Path.home() / ".config") / "teledrive"
+
+
 def find_install_dir(argv):
     for a in argv:
         if a.startswith("--install-dir="):
@@ -96,6 +112,8 @@ def find_install_dir(argv):
     reg = registry_install_dir()
     if reg:
         return reg
+    if not is_windows():
+        return posix_data_dir()
     local = os.environ.get("LOCALAPPDATA")
     return Path(local) / "TeleDrive" if local else Path.home() / "TeleDrive"
 
@@ -140,7 +158,23 @@ def _ps(script, env_extra=None):
 
 def remove_shortcuts(log):
     if not is_windows():
-        log("Shortcuts: skipped (Windows only).")
+        # Linux: autostart + app-menu .desktop. macOS: LaunchAgent.
+        targets = []
+        if IS_MAC:
+            targets = [Path.home() / "Library" / "LaunchAgents"
+                       / "com.ckraft.teledrive.plist"]
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            cfg = Path(xdg) if xdg else Path.home() / ".config"
+            targets = [cfg / "autostart" / "teledrive.desktop",
+                       Path.home() / ".local" / "share" / "applications"
+                       / "teledrive.desktop"]
+        for t in targets:
+            try:
+                t.unlink(missing_ok=True)
+                log(f"Removed {t.name}")
+            except OSError:
+                pass
         return
     _ps("$d=[Environment]::GetFolderPath('Desktop'); "
         "Remove-Item \"$d\\TeleDrive.lnk\" -Force "
@@ -155,7 +189,7 @@ def remove_shortcuts(log):
 
 def remove_registry(log):
     if not is_windows():
-        log("Registry entries: skipped (Windows only).")
+        log("Start-on-login entry removed (see above).")
         return
     import winreg
     try:
@@ -177,6 +211,14 @@ def remove_registry(log):
 def stop_app(log):
     """Stop TeleDrive so the drive unmounts and files unlock."""
     if not is_windows():
+        mp = str(Path.home() / "TeleDrive")
+        for cmd in (["umount", mp] if IS_MAC else
+                    ["fusermount3", "-u", mp], ["fusermount", "-u", mp]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        log("TeleDrive folder unmounted (quit the app if still open).")
         return
     out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {EXE_NAME}"],
                          capture_output=True, text=True)
@@ -233,13 +275,13 @@ def run_uninstall(install_dir, keep_data, log):
         return False, (
             "TeleDrive was mostly removed, but some parts could not "
             "be deleted: " + "; ".join(problems) + ".\n\n"
-            "Likely cause: a file was still open, or Windows locked it.\n\n"
-            "What to do: restart the PC, then delete the TeleDrive "
+            "Likely cause: a file was still open or locked.\n\n"
+            "What to do: restart the computer, then delete the TeleDrive "
             f"folder ({install_dir}) manually if it remains. "
             "Your files in Telegram are untouched either way.\n\n"
             "Error code: TD-UNINSTALL-01")
     return True, (
-        "TeleDrive has been removed from this PC.\n\n"
+        "TeleDrive has been removed from this computer.\n\n"
         + ("Your config, file index and cache were kept in:\n"
            f"{install_dir}\nReinstalling later restores your setup.\n\n"
            if keep_data else
@@ -247,8 +289,10 @@ def run_uninstall(install_dir, keep_data, log):
            "Without the index file, TeleDrive cannot list your "
            "Telegram files after a reinstall.\n\n")
         + "Your files in Telegram were NOT deleted.\n"
-          "Python and WinFsp were left installed (other apps may "
-          "use them); remove them in Windows Settings if wanted.")
+          "Python and the filesystem driver (WinFsp/macFUSE/fuse3) "
+          "were left installed (other apps may use them)."
+          + ("\nDrag TeleDrive.app from Applications to the Trash "
+             "to remove the app itself." if IS_MAC else ""))
 
 
 class Uninstaller(tk.Tk):
@@ -271,11 +315,10 @@ class Uninstaller(tk.Tk):
         tk.Label(
             self, bg=BG, fg=MUTED, font=(FONT, 10), justify="left",
             wraplength=500,
-            text=("This removes TeleDrive, its shortcuts, run-on-start "
-                  "and the Windows Settings > Apps entry. The drive "
-                  "will unmount.\n\n"
+            text=("This removes TeleDrive, its shortcuts and "
+                  "run-on-start entry. The drive will unmount.\n\n"
                   "Your files in Telegram will NOT be deleted.\n\n"
-                  f"Install folder: {self.install_dir}"),
+                  f"Folder: {self.install_dir}"),
         ).pack(anchor="w", padx=28, pady=(14, 10))
         self.keep_var = tk.BooleanVar(value=True)
         st = ttk.Style(self)
@@ -323,7 +366,7 @@ class Uninstaller(tk.Tk):
     def _confirm(self):
         if not messagebox.askyesno(
                 "Uninstall TeleDrive",
-                "Remove TeleDrive from this PC?\n\n"
+                "Remove TeleDrive from this computer?\n\n"
                 "The drive will unmount. Your files in Telegram "
                 "stay untouched."):
             return

@@ -33,7 +33,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "TeleDrive"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 BYLINE = "by CKraft"
 UNINSTALL_EXE = "TeleDrive-Uninstall.exe"
 UNINSTALL_KEY = (r"Software\Microsoft\Windows\CurrentVersion"
