@@ -443,3 +443,11 @@ In-app updates download the asset for your OS
 new app into Applications. Linux: the new AppImage starts; replace
 your old AppImage file with it. Config/index are preserved either way.
 
+
+
+## Troubleshooting
+
+- **Sign-in or bot prompt keeps reappearing:** check that your bot token and chat ID in the TeleDrive config are correct, and that the bot is an administrator of your private channel.
+- **Drive does not mount (Windows):** make sure WinFsp is installed, then restart TeleDrive. On Linux, make sure FUSE is available and that you can run the AppImage (`chmod +x TeleDrive-Linux.AppImage`).
+- **Uploads or downloads stall:** check your internet connection and Telegram status, then retry — files are split into 19 MB chunks and verified with SHA-256, so a retry resumes safely.
+- **Still stuck?** Open an issue in this repository with your operating system, TeleDrive version, and any error message shown in the app.
