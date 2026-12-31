@@ -24,24 +24,6 @@ jobs:
           name: windows
           path: dist/TeleDrive-Setup.exe
 
-  macos:
-    runs-on: macos-latest
-    continue-on-error: true
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install build dependencies
-        run: python -m pip install --upgrade pyinstaller fusepy pystray Pillow
-      - name: Build TeleDrive.app + dmg (unsigned)
-        run: bash build_macos.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: dist/TeleDrive-macOS.dmg
-
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -79,7 +61,7 @@ jobs:
         with:
           path: assets
           merge-multiple: true
-      - name: Publish release v1.1.0 (Windows + macOS + Linux)
+      - name: Publish release v1.1.0 (Windows + Linux)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.1.0
@@ -87,6 +69,5 @@ jobs:
           body: |
             TeleDrive by CKraft — your private Telegram channel as a disk.
             Windows: download TeleDrive-Setup.exe and run it (mounts as T:).
-            macOS: TeleDrive-macOS.dmg will be added when a Mac runner is available; if present, download it, drag TeleDrive.app to Applications, first launch right-click > Open (unsigned). Install macFUSE first: https://macfuse.github.io — mounts at ~/TeleDrive.
             Linux: download TeleDrive-Linux.AppImage, chmod +x, run it. Needs fuse3 (sudo apt install fuse3). Mounts at ~/TeleDrive.
           files: assets/*
